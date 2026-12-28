@@ -1,0 +1,233 @@
+import { useMemo, useState } from 'react'
+import type { AircraftRecord, DataSourceStatus, InspectionState } from '../types/flight'
+import { compassDirection, latLonToNm } from '../utils/aviation'
+
+type FilterTab = 'all' | 'airborne' | 'approach' | 'heavy' | 'widebody' | 'narrowbody'
+
+interface FlightBoardPanelProps {
+  aircraft: AircraftRecord[]
+  sourceStatus: DataSourceStatus
+  lastUpdatedLabel: string
+  inspection: InspectionState | null
+  isStandaloneWindow?: boolean
+  onSelectAircraft: (record: AircraftRecord) => void
+  onToggleFreeze: () => void
+  onClearInspection: () => void
+  onPopOutWindow?: () => void
+  onCloseSidebar?: () => void
+}
+
+export function FlightBoardPanel({
+  aircraft,
+  sourceStatus,
+  lastUpdatedLabel,
+  inspection,
+  isStandaloneWindow = false,
+  onSelectAircraft,
+  onToggleFreeze,
+  onClearInspection,
+  onPopOutWindow,
+  onCloseSidebar,
+}: FlightBoardPanelProps) {
+  const [filter, setFilter] = useState<FilterTab>('airborne')
+  const [query, setQuery] = useState('')
+
+  const filteredAircraft = useMemo(() => {
+    const q = query.trim().toUpperCase()
+    return aircraft
+      .filter((ac) => {
+        if (filter === 'airborne' && ac.onGround) return false
+        if (
+          filter === 'approach' &&
+          (ac.onGround || ac.altFt > 6500 || ac.verticalRateFpm > -100)
+        ) {
+          return false
+        }
+        if (filter === 'heavy' && ac.category !== 'super_quad') return false
+        if (filter === 'widebody' && ac.category !== 'widebody_twin') return false
+        if (filter === 'narrowbody' && ac.category !== 'narrowbody_jet') return false
+
+        if (!q) return true
+        return (
+          ac.callsign.includes(q) ||
+          ac.icaoType.includes(q) ||
+          ac.operator.toUpperCase().includes(q) ||
+          ac.registration.includes(q)
+        )
+      })
+      .sort((a, b) => {
+        if (a.onGround !== b.onGround) return a.onGround ? 1 : -1
+        return a.altFt - b.altFt
+      })
+  }, [aircraft, filter, query])
+
+  const s = inspection?.snapshot ?? null
+  const rangeInfo = s ? latLonToNm(s.lat, s.lon) : null
+
+  return (
+    <aside className={`flight-board ${isStandaloneWindow ? 'is-standalone' : 'is-sidebar'}`}>
+      <div className="fb-header">
+        <div>
+          <div className="fb-kicker">
+            {isStandaloneWindow ? 'COMPANION TELEMETRY WINDOW • SYNCED' : 'TACTICAL TELEMETRY & FLIGHT STRIPS'}
+          </div>
+          <div className="fb-title-row">
+            <h2>EGLL FLIGHT BOARD</h2>
+            <span className={`fb-status ${sourceStatus === 'live' ? 'live' : 'sim'}`}>
+              {sourceStatus === 'live' ? `LIVE • ${lastUpdatedLabel}` : 'SIM LOOP'}
+            </span>
+          </div>
+        </div>
+
+        <div className="fb-header-actions">
+          {!isStandaloneWindow && onPopOutWindow && (
+            <button type="button" className="fb-icon-btn" onClick={onPopOutWindow} title="Open in separate side-by-side window">
+              ↗ POP-OUT
+            </button>
+          )}
+          {!isStandaloneWindow && onCloseSidebar && (
+            <button type="button" className="fb-icon-btn" onClick={onCloseSidebar} title="Close sidebar">
+              ✕
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* High-DPI 2D Live / Frozen Telemetry Inspector */}
+      <div className={`fb-inspector ${s ? 'has-target' : ''}`}>
+        {s && inspection ? (
+          <>
+            <div className="fb-insp-top">
+              <span
+                className="fb-frozen-tag"
+                style={{ color: inspection.isFrozen ? '#fbbf24' : '#4ade80' }}
+              >
+                {inspection.isFrozen
+                  ? `FROZEN @ ${inspection.timestampLabel}`
+                  : `● LIVE TRACK • ${inspection.timestampLabel}`}
+              </span>
+              <div className="fb-insp-btns">
+                <button type="button" onClick={onToggleFreeze}>
+                  {inspection.isFrozen ? 'GO LIVE' : 'FREEZE'}
+                </button>
+                <button type="button" onClick={onClearInspection}>
+                  CLEAR
+                </button>
+              </div>
+            </div>
+
+            <div className="fb-callsign-row">
+              <span className="fb-callsign">{s.callsign}</span>
+              <span className="fb-operator">{s.operator}</span>
+            </div>
+
+            <div className="fb-submeta">
+              {`${s.typeName} (${s.icaoType})  •  REG ${s.registration}  •  ${rangeInfo ? `${rangeInfo.distNm.toFixed(1)} NM ${compassDirection(rangeInfo.bearingDeg)} of EGLL` : ''}`}
+            </div>
+
+            <div className="fb-metrics-grid">
+              <div className="fb-metric">
+                <label>ALTITUDE</label>
+                <strong>{s.onGround ? 'GROUND' : `${s.altFt.toLocaleString()} ft (${s.flightLevel})`}</strong>
+              </div>
+              <div className="fb-metric">
+                <label>GROUND SPEED</label>
+                <strong>{`${s.groundSpeedKts} kts`}</strong>
+              </div>
+              <div className="fb-metric">
+                <label>HEADING</label>
+                <strong>{`${String(Math.round(s.headingDeg)).padStart(3, '0')}° ${compassDirection(s.headingDeg)}`}</strong>
+              </div>
+              <div className="fb-metric">
+                <label>VERTICAL RATE</label>
+                <strong
+                  className={
+                    s.verticalRateFpm > 180
+                      ? 'v-climb'
+                      : s.verticalRateFpm < -180
+                        ? 'v-desc'
+                        : 'v-level'
+                  }
+                >
+                  {s.onGround
+                    ? 'SURFACE'
+                    : `${s.verticalRateFpm > 0 ? '+' : ''}${s.verticalRateFpm.toLocaleString()} fpm`}
+                </strong>
+              </div>
+            </div>
+
+            <div className="fb-route-box">
+              <label>ORIGIN / DESTINATION</label>
+              <div>{`${s.origin || 'N/A'}  →  ${s.destination || 'N/A'}`}</div>
+            </div>
+          </>
+        ) : (
+          <div className="fb-empty-inspector">
+            Select any flight strip below or tap/pinch an aircraft tag in the 3D radar for live tracking (+60s forward trajectory vector).
+          </div>
+        )}
+      </div>
+
+      <div className="fb-controls">
+        <input
+          type="search"
+          className="fb-search"
+          placeholder="Filter callsign, ICAO type (A388, B77W), reg..."
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <div className="fb-tabs">
+          {(
+            [
+              ['airborne', 'AIRBORNE'],
+              ['approach', 'ILS/APP'],
+              ['heavy', 'QUAD'],
+              ['widebody', 'WIDE'],
+              ['narrowbody', 'NARROW'],
+              ['all', 'ALL'],
+            ] as [FilterTab, string][]
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={filter === key ? 'active' : ''}
+              onClick={() => setFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="fb-list">
+        {filteredAircraft.map((ac) => {
+          const isSelected = inspection?.hex === ac.hex
+          const vArrow =
+            ac.onGround ? 'GND' : ac.verticalRateFpm > 180 ? '▲' : ac.verticalRateFpm < -180 ? '▼' : '—'
+          return (
+            <button
+              key={ac.hex}
+              type="button"
+              className={`fb-strip ${isSelected ? 'selected' : ''}`}
+              onClick={() => onSelectAircraft(ac)}
+            >
+              <div className="fb-strip-main">
+                <span className="fb-strip-cs">{ac.callsign}</span>
+                <span className="fb-strip-type">{ac.icaoType}</span>
+                <span className="fb-strip-op">{ac.operator}</span>
+              </div>
+              <div className="fb-strip-tele">
+                <span className="fb-strip-fl">{ac.flightLevel}</span>
+                <span className="fb-strip-v">{vArrow}</span>
+                <span className="fb-strip-gs">{`${ac.groundSpeedKts}kt`}</span>
+              </div>
+            </button>
+          )
+        })}
+        {filteredAircraft.length === 0 && (
+          <div className="fb-no-results">No aircraft match current filter.</div>
+        )}
+      </div>
+    </aside>
+  )
+}
