@@ -105,6 +105,7 @@ The dev server also proxies `/api/adsb/*` to `https://opendata.adsb.fi/api/*`, w
 ```bash
 npm run build     # type-check (tsc -b) and production bundle to dist/
 npm run preview   # serve the production build (HTTPS, port 4173, with the same proxy)
+npm test          # run Vitest unit tests
 ```
 
 ### URL parameters
@@ -118,28 +119,37 @@ npm run preview   # serve the production build (HTTPS, port 4173, with the same 
 ## Project structure
 ```
 src/
-├── App.tsx                     # Main app, XR store, preferences, companion window
-├── main.tsx                    # Entry point + Troika SDF font config (128px glyphs)
+├── App.tsx                     # Lazy router between 3D radar and 2D companion window
+├── main.tsx                    # React root entry point
 ├── style.css                   # 2D overlay, split sidebar and flight board styles
+├── apps/
+│   ├── MainRadarApp.tsx        # Main 3D/WebXR radar app, drag/orbit sync, shortcuts
+│   └── CompanionApp.tsx        # Standalone 2D companion window (zero Three.js payload)
+├── xr/
+│   └── xrStore.ts              # Shared @react-three/xr store config
 ├── components/
+│   ├── CanvasErrorBoundary.tsx # WebGL / React error boundary recovery UI
 │   ├── RadarPlatform.tsx       # Glass base, range rings, bearing ticks, sweep, rim drag
 │   ├── TerrainAndThames.tsx    # DEM relief, contours, Thames, reservoirs, holds, airports
-│   ├── MergedBuildings.tsx     # OSM extrusions + sculpted landmarks (1 draw call)
+│   ├── MergedBuildings.tsx     # Deduplicated OSM extrusions + sculpted landmarks (1 draw call)
 │   ├── ApproachCorridors.tsx   # 27L/R and 09L/R ILS funnels with auto-detection
-│   ├── AircraftAirspace.tsx    # Instanced aircraft, trails, drop-lines, tags, 60s vector
-│   ├── TelemetryCard.tsx       # 3D live/frozen inspection card
+│   ├── AircraftAirspace.tsx    # Instanced aircraft, phase coloring, trails, tags, 60s vector
+│   ├── TelemetryCard.tsx       # 3D live/frozen inspection card with camera-side anchoring
 │   ├── CurvedSpatialHud.tsx    # Curved HUD control panel
-│   ├── DeckGrabBar.tsx         # Grab bar for moving the deck
+│   ├── DeckGrabBar.tsx         # Grab bar for moving the deck (camera-relative bounds)
 │   ├── FlightBoardPanel.tsx    # 2D flight strips + inspector (sidebar / pop-out)
 │   └── VrDome.tsx              # Starfield / grid dome for VR mode
 ├── data/
 │   ├── londonDem.ts            # Baked 160×160 elevation grid (Int16, base64)
 │   └── londonOsmData.ts        # Baked OSM building + reservoir footprints
-├── hooks/useFlightTraffic.ts   # Polling, trail history, simulator fallback
+├── hooks/
+│   ├── useFlightTraffic.ts     # Sequential polling, failure backoff, simulator fallback
+│   └── usePreferences.ts       # localStorage preference persistence
 ├── services/adsbService.ts     # adsb.fi client, normalization, Heathrow simulator
 ├── utils/
-│   ├── aviation.ts             # Projection, DEM sampling, altitude mapping, type matching
-│   ├── aircraftGeometries.ts   # Procedural aircraft meshes
+│   ├── aviation.ts             # Projection, altitude/filter math, type & operator matching
+│   ├── terrainDem.ts           # Lazy DEM decoding, bilinear sampling, relief height curve
+│   ├── aircraftGeometries.ts   # Procedural aircraft meshes (shared singleton cache)
 │   └── companionSync.ts        # BroadcastChannel message types
 └── types/                      # Shared types + Troika typings
 public/fonts/inter-600.woff     # Self-hosted font for offline SDF text
@@ -167,8 +177,6 @@ public/fonts/inter-600.woff     # Self-hosted font for offline SDF text
 - **The baked data can't currently be regenerated.** The terrain and building files under `src/data/` came from one-off bake scripts that aren't in the repo. Refreshing them means rewriting those scripts (Terrarium tiles at zoom 10, plus an Overpass query).
 - **Not yet tested on a physical Quest 3.** Desktop browser testing is done; hand and pinch behavior on real hardware hasn't been checked.
 - **`window.open` behavior on Quest:** on Quest Browser, the pop-out board may open as a new tab rather than a separate window.
-- **Large bundle:** about 1.9 MB minified, mostly the baked data and three.js. Vite will warn about chunk size.
-- **Template leftovers:** `@fontsource/inter` (in devDependencies) and the files in `src/assets/` are unused and can be removed.
 
 ---
 

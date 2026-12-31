@@ -11,6 +11,7 @@ export type CompanionMessage =
       aircraft: AircraftRecord[]
       sourceStatus: DataSourceStatus
       lastUpdatedLabel: string
+      fallbackReason?: string | null
     }
   | {
       type: 'INSPECTION_SELECT'

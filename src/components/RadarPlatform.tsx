@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useFrame, type ThreeEvent } from '@react-three/fiber'
 import { Text } from '@react-three/drei'
 import * as THREE from 'three'
@@ -7,18 +7,26 @@ import { DIORAMA_RADIUS_M, NM_TO_DIORAMA_M } from '../utils/aviation'
 interface RadarPlatformProps {
   onRotateDelta: (deltaYawRad: number) => void
   onScaleFactor: (factor: number) => void
+  onDragStateChange?: (dragging: boolean) => void
+  onBackgroundClick?: () => void
 }
 
 const RANGE_RINGS_NM = [5, 10, 20]
 const BEARING_LABELS = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330]
 
-export function RadarPlatform({ onRotateDelta, onScaleFactor }: RadarPlatformProps) {
+export function RadarPlatform({
+  onRotateDelta,
+  onScaleFactor,
+  onDragStateChange,
+  onBackgroundClick,
+}: RadarPlatformProps) {
   const sweepMatRef = useRef<THREE.ShaderMaterial>(null)
   // Native multi-pointer map: 1 active native pointer rotates turntable; 2 active native pointers pinch-scale + rotate
   const activePointersRef = useRef<Map<number, THREE.Vector3>>(new Map())
   const prevSingleAngleRef = useRef<number | null>(null)
   const prevDualStateRef = useRef<{ span: number; angle: number } | null>(null)
   const localHelperGroupRef = useRef<THREE.Group>(null)
+  const tmpCenterRef = useRef(new THREE.Vector3())
 
   // Single merged LineSegments geometry for all 360° bearing ticks (000°-359°),
   // 5 / 10 / 20 NM range rings, outer 25 NM perimeter ring, and cardinal crosshairs (1 draw call)
@@ -73,10 +81,8 @@ export function RadarPlatform({ onRotateDelta, onScaleFactor }: RadarPlatformPro
     // Subtle cardinal axis lines (000-180, 090-270) interrupted near center airport
     const innerGap = 2.4 * NM_TO_DIORAMA_M
     const outerSpan = DIORAMA_RADIUS_M - 0.015
-    // North / South
     positions.push(0, y, -innerGap, 0, y, -outerSpan)
     positions.push(0, y, innerGap, 0, y, outerSpan)
-    // East / West
     positions.push(innerGap, y, 0, outerSpan, y, 0)
     positions.push(-innerGap, y, 0, -outerSpan, y, 0)
 
@@ -84,6 +90,12 @@ export function RadarPlatform({ onRotateDelta, onScaleFactor }: RadarPlatformPro
     geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
     return geom
   }, [])
+
+  useEffect(() => {
+    return () => {
+      radarLinesGeometry.dispose()
+    }
+  }, [radarLinesGeometry])
 
   // Lightweight analytic radar sweep shader (capped, zero particles, locked 90Hz)
   const sweepShader = useMemo(
@@ -108,12 +120,10 @@ export function RadarPlatform({ onRotateDelta, onScaleFactor }: RadarPlatformPro
           float r = length(vPos) / ${DIORAMA_RADIUS_M.toFixed(4)};
           if (r > 1.0) discard;
 
-          // Bearing angle clockwise from +Y (North in rotated plane)
           float angle = atan(vPos.x, vPos.y);
           float sweepAngle = mod(uTime * 0.85, 6.2831853);
           float diff = mod(sweepAngle - angle + 6.2831853, 6.2831853);
 
-          // 38-degree trailing phosphor wedge
           float wedge = smoothstep(0.68, 0.0, diff) * step(diff, 0.68);
           float leadingEdge = smoothstep(0.035, 0.0, diff);
 
@@ -135,7 +145,7 @@ export function RadarPlatform({ onRotateDelta, onScaleFactor }: RadarPlatformPro
 
   // Native WebXR / R3F pointer drag on outer rim: 1 pointer = rotate turntable, 2 pointers = pinch-scale & rotate
   const getDioramaWorldCenter = () => {
-    const center = new THREE.Vector3()
+    const center = tmpCenterRef.current.set(0, 0, 0)
     const root = localHelperGroupRef.current?.parent
     if (root) {
       root.getWorldPosition(center)
@@ -148,7 +158,11 @@ export function RadarPlatform({ onRotateDelta, onScaleFactor }: RadarPlatformPro
     const target = e.target as unknown as { setPointerCapture?: (id: number) => void }
     target.setPointerCapture?.(e.pointerId)
 
+    const wasEmpty = activePointersRef.current.size === 0
     activePointersRef.current.set(e.pointerId, e.point.clone())
+    if (wasEmpty) {
+      onDragStateChange?.(true)
+    }
 
     if (activePointersRef.current.size === 1) {
       const center = getDioramaWorldCenter()
@@ -211,6 +225,9 @@ export function RadarPlatform({ onRotateDelta, onScaleFactor }: RadarPlatformPro
   const handleRimPointerUp = (e: ThreeEvent<PointerEvent>) => {
     if (!activePointersRef.current.has(e.pointerId)) return
     e.stopPropagation()
+    const target = e.target as unknown as { releasePointerCapture?: (id: number) => void }
+    target.releasePointerCapture?.(e.pointerId)
+
     activePointersRef.current.delete(e.pointerId)
     prevDualStateRef.current = null
 
@@ -220,13 +237,21 @@ export function RadarPlatform({ onRotateDelta, onScaleFactor }: RadarPlatformPro
       prevSingleAngleRef.current = Math.atan2(remaining.x - center.x, remaining.z - center.z)
     } else {
       prevSingleAngleRef.current = null
+      onDragStateChange?.(false)
     }
   }
 
   return (
     <group ref={localHelperGroupRef}>
       {/* Translucent Obsidian Glass Base Platform (#060c14, opacity 0.65) */}
-      <mesh position={[0, -0.0045, 0]}>
+      <mesh
+        position={[0, -0.0045, 0]}
+        onClick={(e) => {
+          if (e.delta <= 4) {
+            onBackgroundClick?.()
+          }
+        }}
+      >
         <cylinderGeometry args={[DIORAMA_RADIUS_M + 0.004, DIORAMA_RADIUS_M + 0.001, 0.009, 96]} />
         <meshPhysicalMaterial
           color="#060c14"

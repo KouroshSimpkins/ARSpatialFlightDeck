@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useThree } from '@react-three/fiber'
 import { Text } from '@react-three/drei'
 import * as THREE from 'three'
 import type {
+  AircraftColorMode,
   CorridorRunwayMode,
   DataSourceStatus,
   DeckTiltPreset,
@@ -25,6 +26,7 @@ interface CurvedSpatialHudProps {
   reliefLevel: TerrainReliefLevel
   deckTiltDeg: DeckTiltPreset
   showTrailsAndDrops: boolean
+  colorMode: AircraftColorMode
   dioramaScale: number
   frontOffsetZ: number
   onSelectViewMode: (mode: SpatialViewMode) => void
@@ -35,6 +37,7 @@ interface CurvedSpatialHudProps {
   onCycleReliefLevel: () => void
   onCycleDeckTilt: () => void
   onToggleTrailsAndDrops: () => void
+  onToggleColorMode: () => void
   onToggleForceSimulated: () => void
   onScaleStep: (factor: number) => void
   onResetTransform: () => void
@@ -55,65 +58,79 @@ function SpatialHudButton({
   label,
   position,
   rotationY = 0,
-  width = 0.052,
+  width = 0.048,
   height = 0.0165,
   active = false,
   accentColor = '#00f0ff',
   onTrigger,
 }: SpatialButtonProps) {
   const [hovered, setHovered] = useState(false)
+  const [pressed, setPressed] = useState(false)
+
+  // Tactile Z pop on hover / depress on press for WebXR hand-ray feedback
+  const zOffset = pressed ? -0.001 : hovered ? 0.0016 : 0
 
   return (
     <group position={position} rotation={[0, rotationY, 0]}>
-      <mesh
-        onClick={(e) => {
-          e.stopPropagation()
-          onTrigger()
-        }}
-        onPointerOver={(e) => {
-          e.stopPropagation()
-          setHovered(true)
-        }}
-        onPointerOut={() => setHovered(false)}
-      >
-        <planeGeometry args={[width, height]} />
-        <meshBasicMaterial
-          color={active ? '#0b3b52' : hovered ? '#0f2b42' : '#040c15'}
-          transparent
-          opacity={active ? 0.95 : 0.86}
-        />
-      </mesh>
+      <group position={[0, 0, zOffset]}>
+        <mesh
+          onClick={(e) => {
+            e.stopPropagation()
+            onTrigger()
+          }}
+          onPointerDown={(e) => {
+            e.stopPropagation()
+            setPressed(true)
+          }}
+          onPointerUp={() => setPressed(false)}
+          onPointerOver={(e) => {
+            e.stopPropagation()
+            setHovered(true)
+          }}
+          onPointerOut={() => {
+            setHovered(false)
+            setPressed(false)
+          }}
+        >
+          <planeGeometry args={[width, height]} />
+          <meshBasicMaterial
+            color={active ? '#0b3b52' : hovered ? '#0f2b42' : '#040c15'}
+            transparent
+            opacity={active ? 0.95 : 0.86}
+          />
+        </mesh>
 
-      <mesh position={[0, height * 0.5 - 0.0006, 0.0002]}>
-        <planeGeometry args={[width, 0.0012]} />
-        <meshBasicMaterial
-          color={active ? accentColor : hovered ? '#7dd3fc' : '#155e75'}
-          transparent
-          opacity={active || hovered ? 0.98 : 0.6}
-        />
-      </mesh>
-      <mesh position={[0, -height * 0.5 + 0.0006, 0.0002]}>
-        <planeGeometry args={[width, 0.0008]} />
-        <meshBasicMaterial
-          color={active ? accentColor : '#155e75'}
-          transparent
-          opacity={active ? 0.88 : 0.45}
-        />
-      </mesh>
+        <mesh position={[0, height * 0.5 - 0.0006, 0.0002]}>
+          <planeGeometry args={[width, 0.0012]} />
+          <meshBasicMaterial
+            color={active ? accentColor : hovered ? '#7dd3fc' : '#155e75'}
+            transparent
+            opacity={active || hovered ? 0.98 : 0.6}
+          />
+        </mesh>
+        <mesh position={[0, -height * 0.5 + 0.0006, 0.0002]}>
+          <planeGeometry args={[width, 0.0008]} />
+          <meshBasicMaterial
+            color={active ? accentColor : '#155e75'}
+            transparent
+            opacity={active ? 0.88 : 0.45}
+          />
+        </mesh>
 
-      <Text
-        sdfGlyphSize={128}
-        position={[0, 0, 0.0005]}
-        fontSize={0.00345}
-        letterSpacing={0.02}
-        outlineWidth={0.00022}
-        outlineColor="#01060d"
-        color={active ? '#ffffff' : hovered ? '#f0f9ff' : '#bae6fd'}
-        anchorX="center"
-        anchorY="middle"
-      >
-        {label}
-      </Text>
+        <Text
+          sdfGlyphSize={128}
+          position={[0, 0, 0.0005]}
+          fontSize={0.00335}
+          letterSpacing={0.02}
+          outlineWidth={0.00022}
+          outlineColor="#01060d"
+          color={active ? '#ffffff' : hovered ? '#f0f9ff' : '#bae6fd'}
+          anchorX="center"
+          anchorY="middle"
+        >
+          {label}
+        </Text>
+      </group>
     </group>
   )
 }
@@ -139,6 +156,7 @@ export function CurvedSpatialHud({
   reliefLevel,
   deckTiltDeg,
   showTrailsAndDrops,
+  colorMode,
   dioramaScale,
   frontOffsetZ,
   onSelectViewMode,
@@ -149,13 +167,14 @@ export function CurvedSpatialHud({
   onCycleReliefLevel,
   onCycleDeckTilt,
   onToggleTrailsAndDrops,
+  onToggleColorMode,
   onToggleForceSimulated,
   onScaleStep,
   onResetTransform,
 }: CurvedSpatialHudProps) {
   const { camera } = useThree()
   const curveRadius = 0.36
-  const arcAngle = 0.92
+  const arcAngle = 1.06
   const panelHeight = 0.074
 
   const { curvedGlassGeom, curvedRailsGeom } = useMemo(() => {
@@ -163,7 +182,7 @@ export function CurvedSpatialHud({
       curveRadius,
       curveRadius,
       panelHeight,
-      40,
+      44,
       1,
       true,
       -arcAngle * 0.5,
@@ -171,7 +190,7 @@ export function CurvedSpatialHud({
     )
 
     const railPositions: number[] = []
-    const segs = 40
+    const segs = 44
     for (const ySign of [-1, 1]) {
       const y = ySign * (panelHeight * 0.5)
       for (let i = 0; i < segs; i++) {
@@ -192,6 +211,13 @@ export function CurvedSpatialHud({
 
     return { curvedGlassGeom: glass, curvedRailsGeom: rails }
   }, [])
+
+  useEffect(() => {
+    return () => {
+      curvedGlassGeom.dispose()
+      curvedRailsGeom.dispose()
+    }
+  }, [curvedGlassGeom, curvedRailsGeom])
 
   const arcPose = (angleRad: number, y: number, rOffset = 0.0018) => {
     const r = curveRadius + rOffset
@@ -220,20 +246,22 @@ export function CurvedSpatialHud({
   const reliefLabel =
     reliefLevel === 0 ? 'DEM: FLAT' : reliefLevel === 4 ? 'DEM: 4X' : 'DEM: 8X'
 
-  // Row 1 (5 controls across curved arc)
-  const r1ModeAr = arcPose(-0.31, 0.0035)
-  const r1ModeVr = arcPose(-0.155, 0.0035)
-  const r1Ils = arcPose(0.0, 0.0035)
-  const r1Filter = arcPose(0.16, 0.0035)
-  const r1Trails = arcPose(0.315, 0.0035)
+  // Row 1 (6 well-spaced controls across curved arc, ~7-8mm gaps for Quest 3 hand rays)
+  const r1ModeAr = arcPose(-0.39, 0.0035)
+  const r1ModeVr = arcPose(-0.235, 0.0035)
+  const r1Ils = arcPose(-0.075, 0.0035)
+  const r1Filter = arcPose(0.085, 0.0035)
+  const r1Color = arcPose(0.24, 0.0035)
+  const r1Trails = arcPose(0.39, 0.0035)
 
-  // Row 2 (6 ergonomic controls across curved arc)
-  const r2Relief = arcPose(-0.32, -0.0195)
-  const r2Tilt = arcPose(-0.19, -0.0195)
-  const r2Feed = arcPose(-0.065, -0.0195)
-  const r2ZoomOut = arcPose(0.05, -0.0195)
-  const r2ZoomIn = arcPose(0.155, -0.0195)
-  const r2SummonOrExit = arcPose(0.295, -0.0195)
+  // Row 2 (7 ergonomic controls with ~7-8mm gaps; SUMMON available in both XR and desktop)
+  const r2Relief = arcPose(-0.41, -0.0195)
+  const r2Tilt = arcPose(-0.27, -0.0195)
+  const r2Feed = arcPose(-0.14, -0.0195)
+  const r2ZoomOut = arcPose(-0.01, -0.0195)
+  const r2ZoomIn = arcPose(0.12, -0.0195)
+  const r2Summon = arcPose(0.255, -0.0195)
+  const r2ResetOrExit = arcPose(0.405, -0.0195)
 
   const handleSummon = () => {
     const pos = new THREE.Vector3()
@@ -276,12 +304,12 @@ export function CurvedSpatialHud({
           {`SPATIAL FLIGHT DECK • EGLL HEATHROW • ${statusText}`}
         </Text>
 
-        {/* Primary Row: AR/VR, Auto-Runway ILS, Traffic Filter, Trails */}
+        {/* Primary Row: AR/VR, Auto-Runway ILS, Traffic Filter, Color Mode, Trails */}
         <SpatialHudButton
           label="PASSTHROUGH"
           position={r1ModeAr.pos}
           rotationY={r1ModeAr.rotY}
-          width={0.052}
+          width={0.05}
           active={viewMode === 'passthrough'}
           accentColor="#00f0ff"
           onTrigger={() => onSelectViewMode('passthrough')}
@@ -290,7 +318,7 @@ export function CurvedSpatialHud({
           label="FULL VR"
           position={r1ModeVr.pos}
           rotationY={r1ModeVr.rotY}
-          width={0.046}
+          width={0.044}
           active={viewMode === 'vr'}
           accentColor="#38bdf8"
           onTrigger={() => onSelectViewMode('vr')}
@@ -308,22 +336,31 @@ export function CurvedSpatialHud({
           label={FILTER_LABELS[trafficFilter]}
           position={r1Filter.pos}
           rotationY={r1Filter.rotY}
-          width={0.052}
+          width={0.05}
           active={trafficFilter !== 'all'}
           accentColor="#fbbf24"
           onTrigger={onCycleTrafficFilter}
         />
         <SpatialHudButton
+          label={colorMode === 'phase' ? 'COL: PHASE' : 'COL: CYAN'}
+          position={r1Color.pos}
+          rotationY={r1Color.rotY}
+          width={0.048}
+          active={colorMode === 'phase'}
+          accentColor="#4ade80"
+          onTrigger={onToggleColorMode}
+        />
+        <SpatialHudButton
           label="TRAILS"
           position={r1Trails.pos}
           rotationY={r1Trails.rotY}
-          width={0.046}
+          width={0.042}
           active={showTrailsAndDrops}
           accentColor="#00f0ff"
           onTrigger={onToggleTrailsAndDrops}
         />
 
-        {/* Secondary Row: DEM Relief, Deck Tilt, Feed, Scale -/+, Place/Exit */}
+        {/* Secondary Row: DEM Relief, Deck Tilt, Feed, Scale -/+, Summon, Reset/Exit */}
         <SpatialHudButton
           label={reliefLabel}
           position={r2Relief.pos}
@@ -358,7 +395,7 @@ export function CurvedSpatialHud({
           label="SCALE -"
           position={r2ZoomOut.pos}
           rotationY={r2ZoomOut.rotY}
-          width={0.036}
+          width={0.038}
           height={0.0155}
           onTrigger={() => onScaleStep(0.86)}
         />
@@ -366,22 +403,28 @@ export function CurvedSpatialHud({
           label="SCALE +"
           position={r2ZoomIn.pos}
           rotationY={r2ZoomIn.rotY}
-          width={0.036}
+          width={0.038}
           height={0.0155}
           onTrigger={() => onScaleStep(1.16)}
         />
         <SpatialHudButton
-          label={xrActive ? 'EXIT -> WIN' : 'RESET DECK'}
-          position={r2SummonOrExit.pos}
-          rotationY={r2SummonOrExit.rotY}
-          width={0.05}
+          label="SUMMON"
+          position={r2Summon.pos}
+          rotationY={r2Summon.rotY}
+          width={0.044}
+          height={0.0155}
+          accentColor="#00f0ff"
+          onTrigger={handleSummon}
+        />
+        <SpatialHudButton
+          label={xrActive ? 'EXIT -> WIN' : 'RESET'}
+          position={r2ResetOrExit.pos}
+          rotationY={r2ResetOrExit.rotY}
+          width={0.048}
           height={0.0155}
           active={xrActive}
           accentColor={xrActive ? '#fbbf24' : '#00f0ff'}
-          onTrigger={xrActive ? onExitXrToWindow : () => {
-            handleSummon()
-            onResetTransform()
-          }}
+          onTrigger={xrActive ? onExitXrToWindow : onResetTransform}
         />
       </group>
     </group>

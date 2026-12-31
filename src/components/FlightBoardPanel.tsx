@@ -1,6 +1,11 @@
 import { useMemo, useState } from 'react'
 import type { AircraftRecord, DataSourceStatus, InspectionState } from '../types/flight'
-import { compassDirection, latLonToNm } from '../utils/aviation'
+import {
+  compassDirection,
+  estimateEgllApproachEtaMin,
+  isEmergencySquawk,
+  latLonToNm,
+} from '../utils/aviation'
 
 type FilterTab = 'all' | 'airborne' | 'approach' | 'heavy' | 'widebody' | 'narrowbody'
 
@@ -8,6 +13,7 @@ interface FlightBoardPanelProps {
   aircraft: AircraftRecord[]
   sourceStatus: DataSourceStatus
   lastUpdatedLabel: string
+  fallbackReason?: string | null
   inspection: InspectionState | null
   isStandaloneWindow?: boolean
   onSelectAircraft: (record: AircraftRecord) => void
@@ -21,6 +27,7 @@ export function FlightBoardPanel({
   aircraft,
   sourceStatus,
   lastUpdatedLabel,
+  fallbackReason,
   inspection,
   isStandaloneWindow = false,
   onSelectAircraft,
@@ -52,10 +59,14 @@ export function FlightBoardPanel({
           ac.callsign.includes(q) ||
           ac.icaoType.includes(q) ||
           ac.operator.toUpperCase().includes(q) ||
-          ac.registration.includes(q)
+          ac.registration.includes(q) ||
+          ac.squawk.includes(q)
         )
       })
       .sort((a, b) => {
+        const aEmerg = isEmergencySquawk(a.squawk)
+        const bEmerg = isEmergencySquawk(b.squawk)
+        if (aEmerg !== bEmerg) return aEmerg ? -1 : 1
         if (a.onGround !== b.onGround) return a.onGround ? 1 : -1
         return a.altFt - b.altFt
       })
@@ -63,6 +74,13 @@ export function FlightBoardPanel({
 
   const s = inspection?.snapshot ?? null
   const rangeInfo = s ? latLonToNm(s.lat, s.lon) : null
+  const etaMin = s ? estimateEgllApproachEtaMin(s) : null
+  const isTargetInRange = useMemo(
+    () => (inspection ? aircraft.some((a) => a.hex === inspection.hex) : false),
+    [aircraft, inspection]
+  )
+  const signalLost = Boolean(inspection && !inspection.isFrozen && !isTargetInRange)
+  const isEmergency = Boolean(s && isEmergencySquawk(s.squawk))
 
   return (
     <aside className={`flight-board ${isStandaloneWindow ? 'is-standalone' : 'is-sidebar'}`}>
@@ -73,8 +91,15 @@ export function FlightBoardPanel({
           </div>
           <div className="fb-title-row">
             <h2>EGLL FLIGHT BOARD</h2>
-            <span className={`fb-status ${sourceStatus === 'live' ? 'live' : 'sim'}`}>
-              {sourceStatus === 'live' ? `LIVE • ${lastUpdatedLabel}` : 'SIM LOOP'}
+            <span
+              className={`fb-status ${sourceStatus === 'live' ? 'live' : 'sim'}`}
+              title={fallbackReason ? `Fallback reason: ${fallbackReason}` : undefined}
+            >
+              {sourceStatus === 'live'
+                ? `LIVE • ${lastUpdatedLabel}`
+                : fallbackReason
+                  ? `SIM (${fallbackReason})`
+                  : 'SIM LOOP'}
             </span>
           </div>
         </div>
@@ -94,17 +119,29 @@ export function FlightBoardPanel({
       </div>
 
       {/* High-DPI 2D Live / Frozen Telemetry Inspector */}
-      <div className={`fb-inspector ${s ? 'has-target' : ''}`}>
+      <div className={`fb-inspector ${s ? 'has-target' : ''} ${isEmergency ? 'is-emergency' : ''}`}>
         {s && inspection ? (
           <>
             <div className="fb-insp-top">
               <span
                 className="fb-frozen-tag"
-                style={{ color: inspection.isFrozen ? '#fbbf24' : '#4ade80' }}
+                style={{
+                  color: isEmergency
+                    ? '#ef4444'
+                    : signalLost
+                      ? '#f97316'
+                      : inspection.isFrozen
+                        ? '#fbbf24'
+                        : '#4ade80',
+                }}
               >
-                {inspection.isFrozen
-                  ? `FROZEN @ ${inspection.timestampLabel}`
-                  : `● LIVE TRACK • ${inspection.timestampLabel}`}
+                {isEmergency
+                  ? `⚠ EMERGENCY SQK ${s.squawk} • ${inspection.timestampLabel}`
+                  : signalLost
+                    ? `SIGNAL LOST (OUT OF 25 NM) • LAST ${inspection.timestampLabel}`
+                    : inspection.isFrozen
+                      ? `FROZEN @ ${inspection.timestampLabel}`
+                      : `● LIVE TRACK • ${inspection.timestampLabel}`}
               </span>
               <div className="fb-insp-btns">
                 <button type="button" onClick={onToggleFreeze}>
@@ -122,7 +159,7 @@ export function FlightBoardPanel({
             </div>
 
             <div className="fb-submeta">
-              {`${s.typeName} (${s.icaoType})  •  REG ${s.registration}  •  ${rangeInfo ? `${rangeInfo.distNm.toFixed(1)} NM ${compassDirection(rangeInfo.bearingDeg)} of EGLL` : ''}`}
+              {`${s.typeName} (${s.icaoType})  •  REG ${s.registration}  •  SQK ${s.squawk}  •  ${rangeInfo ? `${rangeInfo.distNm.toFixed(1)} NM ${compassDirection(rangeInfo.bearingDeg)} of EGLL` : ''}`}
             </div>
 
             <div className="fb-metrics-grid">
@@ -158,7 +195,10 @@ export function FlightBoardPanel({
 
             <div className="fb-route-box">
               <label>ORIGIN / DESTINATION</label>
-              <div>{`${s.origin || 'N/A'}  →  ${s.destination || 'N/A'}`}</div>
+              <div>
+                {`${s.origin || 'N/A'}  →  ${s.destination || 'N/A'}`}
+                {etaMin !== null && <span className="fb-eta-pill">{`ETA ~${etaMin.toFixed(1)} min`}</span>}
+              </div>
             </div>
           </>
         ) : (
@@ -172,7 +212,7 @@ export function FlightBoardPanel({
         <input
           type="search"
           className="fb-search"
-          placeholder="Filter callsign, ICAO type (A388, B77W), reg..."
+          placeholder="Filter callsign, ICAO type (A388, B77W), reg, squawk..."
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -202,17 +242,18 @@ export function FlightBoardPanel({
       <div className="fb-list">
         {filteredAircraft.map((ac) => {
           const isSelected = inspection?.hex === ac.hex
+          const stripEmergency = isEmergencySquawk(ac.squawk)
           const vArrow =
             ac.onGround ? 'GND' : ac.verticalRateFpm > 180 ? '▲' : ac.verticalRateFpm < -180 ? '▼' : '—'
           return (
             <button
               key={ac.hex}
               type="button"
-              className={`fb-strip ${isSelected ? 'selected' : ''}`}
+              className={`fb-strip ${isSelected ? 'selected' : ''} ${stripEmergency ? 'emergency' : ''}`}
               onClick={() => onSelectAircraft(ac)}
             >
               <div className="fb-strip-main">
-                <span className="fb-strip-cs">{ac.callsign}</span>
+                <span className="fb-strip-cs">{stripEmergency ? `⚠ ${ac.callsign}` : ac.callsign}</span>
                 <span className="fb-strip-type">{ac.icaoType}</span>
                 <span className="fb-strip-op">{ac.operator}</span>
               </div>

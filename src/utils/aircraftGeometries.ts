@@ -128,6 +128,13 @@ function stripExtraAttributes(geom: THREE.BufferGeometry): THREE.BufferGeometry 
 function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   const cleaned = parts.map(stripExtraAttributes)
   const merged = mergeGeometries(cleaned, false)
+  // Dispose intermediate geometries to avoid leaking temporary GPU buffers
+  for (let i = 0; i < parts.length; i++) {
+    if (cleaned[i] !== parts[i]) {
+      cleaned[i].dispose()
+    }
+    parts[i].dispose()
+  }
   if (!merged) {
     throw new Error('Failed to merge aircraft geometry parts')
   }
@@ -202,11 +209,6 @@ function buildWidebodyTwinGeometry(): THREE.BufferGeometry {
     createFuselage(s * 0.065, s * 0.068, s),
     // High-aspect main wings + raked swept wingtips
     createSweptWings(s * 0.46, s * 0.24, s * 0.08, s * 0.2, s * 0.022, s * 0.035, -s * 0.015, s * 0.01),
-    createSweptWings(s * 0.09, s * 0.08, s * 0.03, s * 0.09, s * 0.016, s * 0.02, s * 0.02, s * 0.21).translate(
-      0,
-      0,
-      0
-    ),
     // Swept raked outer tips
     createVerticalFin(s * 0.04, s * 0.07, s * 0.025, s * 0.06, s * 0.012, s * 0.018, s * 0.21)
       .rotateZ(-0.95)
@@ -320,4 +322,17 @@ export function createAircraftGeometryMap(): Record<AircraftCategory, THREE.Buff
     turboprop: buildTurbopropGeometry(),
     standard_delta: buildStandardDeltaGeometry(),
   }
+}
+
+let sharedGeometryMap: Record<AircraftCategory, THREE.BufferGeometry> | null = null
+
+/**
+ * Shared singleton map of procedural aircraft silhouettes so AircraftAirspace
+ * and TelemetryCard reuse the exact same GPU geometries.
+ */
+export function getSharedAircraftGeometryMap(): Record<AircraftCategory, THREE.BufferGeometry> {
+  if (!sharedGeometryMap) {
+    sharedGeometryMap = createAircraftGeometryMap()
+  }
+  return sharedGeometryMap
 }

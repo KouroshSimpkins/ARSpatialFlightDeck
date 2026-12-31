@@ -19,6 +19,29 @@ export default defineConfig({
       domains: ['localhost', '127.0.0.1', '*.local'],
     }),
   ],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('src/data/londonOsmData')) {
+            return 'london-osm'
+          }
+          if (id.includes('src/data/londonDem')) {
+            return 'london-dem'
+          }
+          if (id.includes('node_modules/three/') || id.includes('node_modules/three-stdlib/')) {
+            return 'three-core'
+          }
+          if (
+            id.includes('node_modules/@react-three/') ||
+            id.includes('node_modules/troika-')
+          ) {
+            return 'r3f-xr'
+          }
+        },
+      },
+    },
+  },
   server: {
     host: true,
     port: 5173,

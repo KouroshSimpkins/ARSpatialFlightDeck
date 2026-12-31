@@ -1,25 +1,32 @@
 import { useRef, useState } from 'react'
-import type { ThreeEvent } from '@react-three/fiber'
+import { useThree, type ThreeEvent } from '@react-three/fiber'
 import { Text } from '@react-three/drei'
 import * as THREE from 'three'
 
 interface DeckGrabBarProps {
-  dioramaPos: [number, number, number]
+  getCurrentDioramaPos: () => [number, number, number]
   frontOffsetZ: number
-  onMoveDiorama: (nextPos: [number, number, number]) => void
+  onMoveDiorama: (nextPos: [number, number, number], isFinal: boolean) => void
+  onDragStateChange?: (dragging: boolean) => void
 }
 
 /**
  * Native WebXR pointer / hand-ray / controller / mouse Grab Bar positioned beneath the Curved HUD.
- * Scales uniformly with the diorama and uses standard @react-three/xr pointer capture events.
+ * Uses camera-relative room-scale bounds and notifies parent to pause OrbitControls during drag.
  */
 export function DeckGrabBar({
-  dioramaPos,
+  getCurrentDioramaPos,
   frontOffsetZ,
   onMoveDiorama,
+  onDragStateChange,
 }: DeckGrabBarProps) {
+  const { camera } = useThree()
   const [hovered, setHovered] = useState(false)
   const [dragging, setDragging] = useState(false)
+
+  const tmpProjectedRef = useRef(new THREE.Vector3())
+  const tmpCamPosRef = useRef(new THREE.Vector3())
+  const lastPosRef = useRef<[number, number, number]>([0, 0.9, -0.48])
 
   const dragSessionRef = useRef<{
     pointerId: number
@@ -33,7 +40,9 @@ export function DeckGrabBar({
     target.setPointerCapture?.(e.pointerId)
 
     const rayDistance = Math.max(0.15, e.ray.origin.distanceTo(e.point))
-    const currentDioramaVec = new THREE.Vector3(dioramaPos[0], dioramaPos[1], dioramaPos[2])
+    const cur = getCurrentDioramaPos()
+    lastPosRef.current = cur
+    const currentDioramaVec = new THREE.Vector3(cur[0], cur[1], cur[2])
     const offsetFromHit = currentDioramaVec.sub(e.point)
 
     dragSessionRef.current = {
@@ -42,6 +51,7 @@ export function DeckGrabBar({
       offsetFromHit,
     }
     setDragging(true)
+    onDragStateChange?.(true)
   }
 
   const handlePointerMove = (e: ThreeEvent<PointerEvent>) => {
@@ -49,23 +59,35 @@ export function DeckGrabBar({
     if (!sess || sess.pointerId !== e.pointerId) return
     e.stopPropagation()
 
-    const projected = new THREE.Vector3()
+    const projected = tmpProjectedRef.current
       .copy(e.ray.origin)
       .addScaledVector(e.ray.direction, sess.rayDistance)
       .add(sess.offsetFromHit)
 
-    onMoveDiorama([
-      THREE.MathUtils.clamp(projected.x, -2.5, 2.5),
-      THREE.MathUtils.clamp(projected.y, 0.25, 1.85),
-      THREE.MathUtils.clamp(projected.z, -2.8, 1.8),
-    ])
+    camera.getWorldPosition(tmpCamPosRef.current)
+    const camX = tmpCamPosRef.current.x
+    const camZ = tmpCamPosRef.current.z
+
+    // Clamp relative to the user's current position so room-scale Quest 3 walking works anywhere
+    const nextPos: [number, number, number] = [
+      THREE.MathUtils.clamp(projected.x, camX - 3.5, camX + 3.5),
+      THREE.MathUtils.clamp(projected.y, 0.25, 2.0),
+      THREE.MathUtils.clamp(projected.z, camZ - 3.5, camZ + 3.5),
+    ]
+    lastPosRef.current = nextPos
+    onMoveDiorama(nextPos, false)
   }
 
   const handlePointerUp = (e: ThreeEvent<PointerEvent>) => {
     if (dragSessionRef.current?.pointerId === e.pointerId) {
       e.stopPropagation()
+      const target = e.target as unknown as { releasePointerCapture?: (id: number) => void }
+      target.releasePointerCapture?.(e.pointerId)
+
       dragSessionRef.current = null
       setDragging(false)
+      onDragStateChange?.(false)
+      onMoveDiorama(lastPosRef.current, true)
     }
   }
 

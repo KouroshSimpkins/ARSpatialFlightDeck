@@ -37,10 +37,20 @@ function inferRouteHint(
   }
 
   const { eastNm, northNm, distNm } = latLonToNm(lat, lon)
-  // Aligned east of EGLL heading ~270° below 5,500 ft descending -> ILS 27L/27R arrival
+  // Aligned east of EGLL heading ~270° below 5,800 ft descending -> ILS 27L/27R arrival
   const isHeadingWest = headingDeg > 245 && headingDeg < 295
   if (eastNm > 0.2 && Math.abs(northNm) < 2.2 && altFt < 5800 && isHeadingWest && vertRateFpm <= 100) {
     const rwy = northNm >= 0.05 ? 'RWY 27R' : 'RWY 27L'
+    return {
+      origin: 'Inbound IFR',
+      destination: `EGLL • Heathrow (${rwy})`,
+    }
+  }
+
+  // Aligned west of EGLL heading ~090° below 5,800 ft descending -> ILS 09L/09R arrival
+  const isHeadingEast = headingDeg > 65 && headingDeg < 115
+  if (eastNm < -0.2 && Math.abs(northNm) < 2.2 && altFt < 5800 && isHeadingEast && vertRateFpm <= 100) {
+    const rwy = northNm >= 0.05 ? 'RWY 09L' : 'RWY 09R'
     return {
       origin: 'Inbound IFR',
       destination: `EGLL • Heathrow (${rwy})`,
@@ -115,6 +125,11 @@ export function normalizeRawAircraft(
     raw.dest
   )
 
+  const seenPosAgeSec =
+    typeof raw.seen_pos === 'number' && Number.isFinite(raw.seen_pos)
+      ? Math.max(0, Math.min(raw.seen_pos, 15))
+      : 0
+
   return {
     hex: raw.hex.toLowerCase(),
     callsign,
@@ -135,13 +150,25 @@ export function normalizeRawAircraft(
     squawk: raw.squawk ?? '1000',
     origin: route.origin,
     destination: route.destination,
-    lastSeenMonoMs: nowMonoMs,
+    lastSeenMonoMs: nowMonoMs - seenPosAgeSec * 1000,
     trail: existingTrail,
   }
 }
 
-async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<RawAdsbResponse> {
+async function fetchJsonWithTimeout(
+  url: string,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<RawAdsbResponse> {
   const controller = new AbortController()
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort()
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
   const id = window.setTimeout(() => controller.abort(), timeoutMs)
   try {
     const res = await fetch(url, {
@@ -158,16 +185,18 @@ async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<Raw
     return (await res.json()) as RawAdsbResponse
   } finally {
     window.clearTimeout(id)
+    externalSignal?.removeEventListener('abort', onExternalAbort)
   }
 }
 
-export async function fetchAdsbFiSnapshot(): Promise<RawAdsbAircraft[]> {
+export async function fetchAdsbFiSnapshot(signal?: AbortSignal): Promise<RawAdsbAircraft[]> {
   // Prefer same-origin Vite / server proxy first (avoids browser CORS blocks on opendata.adsb.fi)
   try {
-    const viaProxy = await fetchJsonWithTimeout(PROXY_ADSB_URL, 4200)
+    const viaProxy = await fetchJsonWithTimeout(PROXY_ADSB_URL, 4200, signal)
     const list = viaProxy.ac ?? viaProxy.aircraft
     if (Array.isArray(list)) return list
   } catch (err) {
+    if (signal?.aborted) throw err
     // Only attempt direct cross-origin request if proxy returned non-JSON/404 (e.g. static hosting without proxy)
     const msg = err instanceof Error ? err.message : ''
     if (!msg.includes('Non-JSON') && !msg.includes('HTTP 404')) {
@@ -175,7 +204,7 @@ export async function fetchAdsbFiSnapshot(): Promise<RawAdsbAircraft[]> {
     }
   }
 
-  const direct = await fetchJsonWithTimeout(DIRECT_ADSB_URL, 3500)
+  const direct = await fetchJsonWithTimeout(DIRECT_ADSB_URL, 3500, signal)
   const list = direct.ac ?? direct.aircraft
   if (!Array.isArray(list)) {
     throw new Error('Invalid adsb.fi payload')

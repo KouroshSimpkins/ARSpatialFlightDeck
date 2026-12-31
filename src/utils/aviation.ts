@@ -1,5 +1,4 @@
 import type { AircraftCategory, AircraftRecord, TrafficFilterMode } from '../types/flight'
-import { DEM_GRID_SIZE, DEM_HALF_SPAN_NM, DEM_INT16_BASE64 } from '../data/londonDem'
 
 // Center: London Heathrow (EGLL)
 export const EGLL_LAT = 51.47
@@ -16,47 +15,6 @@ export const DEFAULT_DIORAMA_POS: [number, number, number] = [0, 0.9, -0.48]
 
 const DEG_TO_RAD = Math.PI / 180
 const COS_EGLL_LAT = Math.cos(EGLL_LAT * DEG_TO_RAD) // ~0.622925
-
-// Decode baked 160x160 Int16 real Greater London DEM (meters ASL) once synchronously
-const DEM_METERS: Float32Array = (() => {
-  const binStr = atob(DEM_INT16_BASE64)
-  const bytes = new Uint8Array(binStr.length)
-  for (let i = 0; i < binStr.length; i++) {
-    bytes[i] = binStr.charCodeAt(i)
-  }
-  const int16 = new Int16Array(bytes.buffer)
-  const out = new Float32Array(int16.length)
-  for (let i = 0; i < int16.length; i++) {
-    out[i] = int16[i] * 0.1
-  }
-  return out
-})()
-
-export function sampleDemMetersAtNm(eastNm: number, northNm: number): number {
-  const u = ((eastNm + DEM_HALF_SPAN_NM) / (DEM_HALF_SPAN_NM * 2)) * (DEM_GRID_SIZE - 1)
-  const v = ((northNm + DEM_HALF_SPAN_NM) / (DEM_HALF_SPAN_NM * 2)) * (DEM_GRID_SIZE - 1)
-
-  const x0 = Math.max(0, Math.min(DEM_GRID_SIZE - 1, Math.floor(u)))
-  const y0 = Math.max(0, Math.min(DEM_GRID_SIZE - 1, Math.floor(v)))
-  const x1 = Math.min(DEM_GRID_SIZE - 1, x0 + 1)
-  const y1 = Math.min(DEM_GRID_SIZE - 1, y0 + 1)
-
-  const tx = Math.max(0, Math.min(1, u - x0))
-  const ty = Math.max(0, Math.min(1, v - y0))
-
-  const c00 = DEM_METERS[y0 * DEM_GRID_SIZE + x0]
-  const c10 = DEM_METERS[y0 * DEM_GRID_SIZE + x1]
-  const c01 = DEM_METERS[y1 * DEM_GRID_SIZE + x0]
-  const c11 = DEM_METERS[y1 * DEM_GRID_SIZE + x1]
-
-  const top = c00 + (c10 - c00) * tx
-  const bot = c01 + (c11 - c01) * tx
-  return top + (bot - top) * ty
-}
-
-export function getDemGridArray(): Float32Array {
-  return DEM_METERS
-}
 
 export function latLonToNm(lat: number, lon: number): {
   eastNm: number
@@ -82,46 +40,26 @@ export function latLonToDioramaXZ(lat: number, lon: number): [number, number] {
   return [eastNm * NM_TO_DIORAMA_M, -northNm * NM_TO_DIORAMA_M]
 }
 
-/**
- * Real Greater London / Chilterns / North Downs DEM terrain height (meters above disc top).
- * reliefMultiplier: 0 (Flat), 4 (Default 4x tactical relief), 8 (8x dramatic topographic relief).
- */
-export function getTerrainHeightAtXZ(x: number, z: number, reliefMultiplier = 4): number {
-  const baseThickness = 0.001
-  if (reliefMultiplier <= 0) {
-    return baseThickness + 0.0004
-  }
-
-  const r = Math.hypot(x, z)
-  const edgeFade = Math.max(0, 1 - Math.pow(r / (DIORAMA_RADIUS_M * 0.992), 8))
-
-  const eastNm = x / NM_TO_DIORAMA_M
-  const northNm = -z / NM_TO_DIORAMA_M
-  const elevMeters = Math.max(0, sampleDemMetersAtNm(eastNm, northNm))
-
-  // True horizontal scale is 1m = 0.008 / 1852 = 0.00000432m; multiply by reliefMultiplier * perceptual factor
-  // At 4x preset -> 280m peak rises ~8.4mm; at 8x preset -> 280m peak rises ~16.8mm
-  const reliefM = (elevMeters / 280) * 0.0021 * reliefMultiplier
-  return baseThickness + reliefM * edgeFade
+export function isEmergencySquawk(squawk: string): boolean {
+  return squawk === '7700' || squawk === '7600' || squawk === '7500'
 }
 
 /**
- * Maps aircraft altitude (feet MSL) to diorama local Y coordinate (meters above platform top).
+ * Estimates arrival ETA in minutes if the aircraft is aligned on final approach to Heathrow.
  */
-export function altitudeToDioramaY(
-  altFt: number,
-  onGround = false,
-  x = 0,
-  z = 0,
-  reliefMultiplier = 4
-): number {
-  const groundY = getTerrainHeightAtXZ(x, z, reliefMultiplier)
-  if (onGround || altFt <= 95) {
-    return groundY + 0.0014
+export function estimateEgllApproachEtaMin(ac: AircraftRecord): number | null {
+  if (ac.onGround || ac.altFt > 6500 || ac.groundSpeedKts < 60 || ac.verticalRateFpm > 100) {
+    return null
   }
-  const clampedAlt = Math.max(0, Math.min(altFt - 83, 43000))
-  const airOffset = Math.pow(clampedAlt / 42000, 0.74) * 0.148
-  return groundY + 0.002 + airOffset
+  const { eastNm, northNm } = latLonToNm(ac.lat, ac.lon)
+  if (Math.abs(northNm) > 2.4) return null
+
+  const onWest = eastNm > 0.2 && ac.headingDeg > 245 && ac.headingDeg < 295
+  const onEast = eastNm < -0.2 && ac.headingDeg > 65 && ac.headingDeg < 115
+  if (!onWest && !onEast) return null
+
+  const thresholdDistNm = Math.max(0, Math.abs(eastNm) - (onWest ? 0.78 : 1.26))
+  return (thresholdDistNm / ac.groundSpeedKts) * 60
 }
 
 /**

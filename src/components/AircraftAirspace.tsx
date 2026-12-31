@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { useFrame } from '@react-three/fiber'
 import { Text } from '@react-three/drei'
 import * as THREE from 'three'
 import type {
   AircraftCategory,
+  AircraftColorMode,
   AircraftRecord,
   TerrainReliefLevel,
   TrafficFilterMode,
@@ -11,13 +12,13 @@ import type {
 import {
   DIORAMA_RADIUS_M,
   NM_TO_DIORAMA_M,
-  altitudeToDioramaY,
   deadReckonPosition,
-  getTerrainHeightAtXZ,
+  isEmergencySquawk,
   latLonToDioramaXZ,
   matchesTrafficFilter,
 } from '../utils/aviation'
-import { createAircraftGeometryMap } from '../utils/aircraftGeometries'
+import { altitudeToDioramaY, getTerrainHeightAtXZ } from '../utils/terrainDem'
+import { getSharedAircraftGeometryMap } from '../utils/aircraftGeometries'
 
 export interface AircraftWorldTarget {
   record: AircraftRecord
@@ -31,6 +32,7 @@ interface AircraftAirspaceProps {
   trafficFilter: TrafficFilterMode
   reliefLevel: TerrainReliefLevel
   showTrailsAndDrops: boolean
+  colorMode: AircraftColorMode
   onSelectAircraft: (record: AircraftRecord) => void
   worldTargetsRef: MutableRefObject<Map<string, AircraftWorldTarget>>
 }
@@ -56,10 +58,147 @@ const STEM_TIER_HEIGHTS = [0.0122, 0.0205, 0.0288]
 
 const COLOR_SELECTED = new THREE.Color('#fbbf24')
 const COLOR_HOVERED = new THREE.Color('#ffffff')
+const COLOR_EMERGENCY = new THREE.Color('#ef4444')
 const COLOR_SUPER = new THREE.Color('#38bdf8')
 const COLOR_DEFAULT = new THREE.Color('#00f0ff')
+const COLOR_CLIMB = new THREE.Color('#4ade80')
+const COLOR_DESCEND = new THREE.Color('#f59e0b')
+const COLOR_GROUND = new THREE.Color('#64748b')
 const COLOR_TRAIL_HEAD = new THREE.Color('#00f0ff')
 const COLOR_TRAIL_TAIL = new THREE.Color('#07364a')
+
+// Shared unit geometries and materials for aircraft tags (avoids allocating ~600 geometries/materials)
+const UNIT_PLANE_GEOM = new THREE.PlaneGeometry(1, 1)
+const UNIT_BOX_GEOM = new THREE.BoxGeometry(1, 1, 1)
+
+const TAG_MAT_HITBOX = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
+const TAG_MAT_STEM_DEFAULT = new THREE.MeshBasicMaterial({ color: '#00f0ff', transparent: true, opacity: 0.75, depthWrite: false })
+const TAG_MAT_STEM_SELECTED = new THREE.MeshBasicMaterial({ color: '#fbbf24', transparent: true, opacity: 0.85, depthWrite: false })
+const TAG_MAT_STEM_EMERGENCY = new THREE.MeshBasicMaterial({ color: '#ef4444', transparent: true, opacity: 0.95, depthWrite: false })
+const TAG_MAT_BG_DEFAULT = new THREE.MeshBasicMaterial({ color: '#030a13', transparent: true, opacity: 0.9, depthWrite: false })
+const TAG_MAT_BG_HOVERED = new THREE.MeshBasicMaterial({ color: '#0a293d', transparent: true, opacity: 0.94, depthWrite: false })
+const TAG_MAT_BG_SELECTED = new THREE.MeshBasicMaterial({ color: '#271a03', transparent: true, opacity: 0.96, depthWrite: false })
+const TAG_MAT_BG_EMERGENCY = new THREE.MeshBasicMaterial({ color: '#3b0909', transparent: true, opacity: 0.96, depthWrite: false })
+const TAG_MAT_BAR_DEFAULT = new THREE.MeshBasicMaterial({ color: '#00f0ff', transparent: true, opacity: 0.92, depthWrite: false })
+const TAG_MAT_BAR_HOVERED = new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.95, depthWrite: false })
+const TAG_MAT_BAR_SELECTED = new THREE.MeshBasicMaterial({ color: '#fbbf24', transparent: true, opacity: 0.96, depthWrite: false })
+const TAG_MAT_BAR_EMERGENCY = new THREE.MeshBasicMaterial({ color: '#ef4444', transparent: true, opacity: 0.98, depthWrite: false })
+
+interface AircraftTagProps {
+  ac: AircraftRecord
+  tier: 0 | 1 | 2
+  isSelected: boolean
+  isHovered: boolean
+  registerGroupRef: (hex: string, el: THREE.Group | null) => void
+  onSelect: (ac: AircraftRecord) => void
+  onHoverChange: (hex: string | null) => void
+}
+
+const AircraftTag = memo(function AircraftTag({
+  ac,
+  tier,
+  isSelected,
+  isHovered,
+  registerGroupRef,
+  onSelect,
+  onHoverChange,
+}: AircraftTagProps) {
+  const isEmergency = isEmergencySquawk(ac.squawk)
+  const tagText = isEmergency
+    ? `⚠ ${ac.callsign} • SQK ${ac.squawk} • ${ac.flightLevel}`
+    : `${ac.callsign} • ${ac.icaoType} • ${ac.flightLevel}`
+  const badgeWidth = Math.max(0.046, tagText.length * 0.00225 + 0.0065)
+  const showLabelVisuals = !ac.onGround || isSelected || isHovered || isEmergency
+
+  const badgeCenterY = STEM_TIER_HEIGHTS[tier]
+  const stemHeight = Math.max(0.0065, badgeCenterY - 0.0052)
+  const stemCenterY = 0.0018 + stemHeight * 0.5
+
+  const stemMat = isEmergency
+    ? TAG_MAT_STEM_EMERGENCY
+    : isSelected
+      ? TAG_MAT_STEM_SELECTED
+      : TAG_MAT_STEM_DEFAULT
+  const bgMat = isEmergency
+    ? TAG_MAT_BG_EMERGENCY
+    : isSelected
+      ? TAG_MAT_BG_SELECTED
+      : isHovered
+        ? TAG_MAT_BG_HOVERED
+        : TAG_MAT_BG_DEFAULT
+  const barMat = isEmergency
+    ? TAG_MAT_BAR_EMERGENCY
+    : isSelected
+      ? TAG_MAT_BAR_SELECTED
+      : isHovered
+        ? TAG_MAT_BAR_HOVERED
+        : TAG_MAT_BAR_DEFAULT
+
+  return (
+    <group
+      ref={(el) => registerGroupRef(ac.hex, el)}
+    >
+      {showLabelVisuals && (
+        <>
+          <mesh
+            geometry={UNIT_PLANE_GEOM}
+            material={stemMat}
+            position={[0, stemCenterY, 0]}
+            scale={[0.00042, stemHeight, 1]}
+          />
+          <mesh
+            geometry={UNIT_PLANE_GEOM}
+            material={bgMat}
+            position={[0, badgeCenterY, 0]}
+            scale={[badgeWidth, 0.007, 1]}
+          />
+          <mesh
+            geometry={UNIT_PLANE_GEOM}
+            material={barMat}
+            position={[0, badgeCenterY + 0.0034, 0.0001]}
+            scale={[badgeWidth, 0.00055, 1]}
+          />
+          <Text
+            position={[0, badgeCenterY - 0.0001, 0.00035]}
+            sdfGlyphSize={128}
+            fontSize={0.00305}
+            letterSpacing={0.025}
+            outlineWidth={0.00022}
+            outlineColor="#01060d"
+            color={isEmergency ? '#fecaca' : isSelected ? '#fef08a' : isHovered ? '#ffffff' : '#f0f9ff'}
+            anchorX="center"
+            anchorY="middle"
+          >
+            {tagText}
+          </Text>
+        </>
+      )}
+
+      {/* Ergonomic Native Pointer / Ray / Poke Hitbox */}
+      <mesh
+        geometry={UNIT_BOX_GEOM}
+        material={TAG_MAT_HITBOX}
+        position={[0, showLabelVisuals ? badgeCenterY * 0.55 : 0.002, 0]}
+        scale={
+          showLabelVisuals
+            ? [Math.max(0.04, badgeWidth + 0.005), badgeCenterY + 0.011, 0.018]
+            : [0.012, 0.008, 0.012]
+        }
+        onClick={(e) => {
+          e.stopPropagation()
+          onSelect(ac)
+        }}
+        onPointerOver={(e) => {
+          e.stopPropagation()
+          onHoverChange(ac.hex)
+        }}
+        onPointerOut={() => {
+          onHoverChange(null)
+        }}
+      />
+    </group>
+  )
+})
 
 export function AircraftAirspace({
   aircraft,
@@ -67,6 +206,7 @@ export function AircraftAirspace({
   trafficFilter,
   reliefLevel,
   showTrailsAndDrops,
+  colorMode,
   onSelectAircraft,
   worldTargetsRef,
 }: AircraftAirspaceProps) {
@@ -84,7 +224,6 @@ export function AircraftAirspace({
     const placed: { x: number; z: number; altFt: number; tier: 0 | 1 | 2 }[] = []
     const horizThresh = 3.8 * NM_TO_DIORAMA_M
 
-    // Sort east-to-west along approach axis for clean deterministic staircase staggering
     const airborne = visibleAircraft
       .filter((ac) => !ac.onGround)
       .map((ac) => {
@@ -110,7 +249,7 @@ export function AircraftAirspace({
     return map
   }, [visibleAircraft])
 
-  const geometries = useMemo(() => createAircraftGeometryMap(), [])
+  const geometries = useMemo(() => getSharedAircraftGeometryMap(), [])
   const trailDotGeom = useMemo(() => new THREE.OctahedronGeometry(1, 0), [])
 
   const categoryMeshRefs = useRef<Record<AircraftCategory, THREE.InstancedMesh | null>>({
@@ -147,11 +286,43 @@ export function AircraftAirspace({
     return geom
   }, [])
 
+  // Dispose locally owned geometries on unmount (shared aircraft geometries persist globally)
+  useEffect(() => {
+    return () => {
+      trailDotGeom.dispose()
+      dropLineGeometry.dispose()
+      predictVectorGeom.dispose()
+    }
+  }, [dropLineGeometry, predictVectorGeom, trailDotGeom])
+
   const dummyObj = useMemo(() => new THREE.Object3D(), [])
   const tmpColor = useMemo(() => new THREE.Color(), [])
   const tmpWorldPos = useMemo(() => new THREE.Vector3(), [])
   const tmpTagWorldPos = useMemo(() => new THREE.Vector3(), [])
   const tmpCamPos = useMemo(() => new THREE.Vector3(), [])
+
+  // Pre-allocated scratch structures for zero-GC useFrame loop
+  const activeHexesRef = useRef<Set<string>>(new Set())
+  const countsRef = useRef<Record<AircraftCategory, number>>({
+    super_quad: 0,
+    widebody_twin: 0,
+    narrowbody_jet: 0,
+    regional_jet: 0,
+    turboprop: 0,
+    standard_delta: 0,
+  })
+
+  const registerGroupRef = useCallback((hex: string, el: THREE.Group | null) => {
+    if (el) {
+      tagGroupRefs.current.set(hex, el)
+    } else {
+      tagGroupRefs.current.delete(hex)
+    }
+  }, [])
+
+  const handleHoverChange = useCallback((hex: string | null) => {
+    setHoveredHex((prev) => (prev === hex ? prev : hex))
+  }, [])
 
   // Update 30-second fading dotted trails
   useEffect(() => {
@@ -168,6 +339,7 @@ export function AircraftAirspace({
 
     for (const ac of visibleAircraft) {
       const isSelected = ac.hex === selectedHex
+      const isEmergency = isEmergencySquawk(ac.squawk)
       for (let i = 0; i < ac.trail.length; i++) {
         if (instanceIdx >= MAX_TRAIL_INSTANCES) break
         const pt = ac.trail[i]
@@ -179,7 +351,7 @@ export function AircraftAirspace({
         const y = altitudeToDioramaY(pt.altFt, pt.onGround, x, z, reliefLevel)
 
         const fade = Math.max(0, 1 - ageSec / 30)
-        const dotScale = (isSelected ? 0.0011 : 0.00078) * (0.32 + 0.68 * fade)
+        const dotScale = (isSelected || isEmergency ? 0.0011 : 0.00078) * (0.32 + 0.68 * fade)
 
         dummyObj.position.set(x, y, z)
         dummyObj.rotation.set(0, 0, 0)
@@ -187,7 +359,9 @@ export function AircraftAirspace({
         dummyObj.updateMatrix()
         mesh.setMatrixAt(instanceIdx, dummyObj.matrix)
 
-        if (isSelected) {
+        if (isEmergency) {
+          tmpColor.copy(COLOR_EMERGENCY).multiplyScalar(0.35 + 0.65 * fade)
+        } else if (isSelected) {
           tmpColor.copy(COLOR_SELECTED).multiplyScalar(0.35 + 0.65 * fade)
         } else {
           tmpColor.copy(COLOR_TRAIL_TAIL).lerp(COLOR_TRAIL_HEAD, fade * fade)
@@ -206,14 +380,13 @@ export function AircraftAirspace({
     const nowMono = performance.now()
     state.camera.getWorldPosition(tmpCamPos)
 
-    const counts: Record<AircraftCategory, number> = {
-      super_quad: 0,
-      widebody_twin: 0,
-      narrowbody_jet: 0,
-      regional_jet: 0,
-      turboprop: 0,
-      standard_delta: 0,
-    }
+    const counts = countsRef.current
+    counts.super_quad = 0
+    counts.widebody_twin = 0
+    counts.narrowbody_jet = 0
+    counts.regional_jet = 0
+    counts.turboprop = 0
+    counts.standard_delta = 0
 
     const dropAttr = dropLineGeometry.getAttribute('position') as THREE.BufferAttribute
     const dropArr = dropAttr.array as Float32Array
@@ -222,11 +395,12 @@ export function AircraftAirspace({
     let selectedLocalPos: [number, number, number] | null = null
     let selectedRecordLive: { ac: AircraftRecord; lat: number; lon: number; altFt: number } | null = null
 
-    const activeHexes = new Set<string>()
+    const activeHexes = activeHexesRef.current
+    activeHexes.clear()
 
     for (let i = 0; i < visibleAircraft.length && i < MAX_AIRCRAFT; i++) {
       const ac = visibleAircraft[i]
-      const dtSec = Math.min(4.0, (nowMono - ac.lastSeenMonoMs) / 1000)
+      const dtSec = Math.min(6.0, Math.max(0, (nowMono - ac.lastSeenMonoMs) / 1000))
       const dr = deadReckonPosition(
         ac.lat,
         ac.lon,
@@ -247,6 +421,7 @@ export function AircraftAirspace({
       activeHexes.add(ac.hex)
       const isSelected = ac.hex === selectedHex
       const isHovered = ac.hex === hoveredHex
+      const isEmergency = isEmergencySquawk(ac.squawk)
 
       if (isSelected) {
         selectedLocalPos = [x, y, z]
@@ -267,13 +442,26 @@ export function AircraftAirspace({
         dummyObj.updateMatrix()
         catMesh.setMatrixAt(catIdx, dummyObj.matrix)
 
-        const col = isSelected
-          ? COLOR_SELECTED
-          : isHovered
-            ? COLOR_HOVERED
-            : ac.category === 'super_quad'
-              ? COLOR_SUPER
-              : COLOR_DEFAULT
+        let col: THREE.Color
+        if (isEmergency) {
+          col = COLOR_EMERGENCY
+        } else if (isSelected) {
+          col = COLOR_SELECTED
+        } else if (isHovered) {
+          col = COLOR_HOVERED
+        } else if (colorMode === 'phase') {
+          if (ac.onGround) {
+            col = COLOR_GROUND
+          } else if (ac.verticalRateFpm > 250) {
+            col = COLOR_CLIMB
+          } else if (ac.verticalRateFpm < -250) {
+            col = COLOR_DESCEND
+          } else {
+            col = ac.category === 'super_quad' ? COLOR_SUPER : COLOR_DEFAULT
+          }
+        } else {
+          col = ac.category === 'super_quad' ? COLOR_SUPER : COLOR_DEFAULT
+        }
         catMesh.setColorAt(catIdx, col)
         counts[ac.category] = catIdx + 1
       }
@@ -470,105 +658,19 @@ export function AircraftAirspace({
         />
       </mesh>
 
-      {/* Auto-Staggered High-Resolution 128px-SDF Spatial Tags */}
-      {visibleAircraft.map((ac) => {
-        const isSelected = ac.hex === selectedHex
-        const isHovered = ac.hex === hoveredHex
-        const tagText = `${ac.callsign} • ${ac.icaoType} • ${ac.flightLevel}`
-        const badgeWidth = Math.max(0.046, tagText.length * 0.00225 + 0.0065)
-        const showLabelVisuals = !ac.onGround || isSelected || isHovered
-
-        const tier = stemTierByHex.get(ac.hex) ?? 0
-        const badgeCenterY = STEM_TIER_HEIGHTS[tier]
-        const stemHeight = Math.max(0.0065, badgeCenterY - 0.0052)
-        const stemCenterY = 0.0018 + stemHeight * 0.5
-
-        return (
-          <group
-            key={ac.hex}
-            ref={(el) => {
-              if (el) {
-                tagGroupRefs.current.set(ac.hex, el)
-              } else {
-                tagGroupRefs.current.delete(ac.hex)
-              }
-            }}
-          >
-            {showLabelVisuals && (
-              <>
-                <mesh position={[0, stemCenterY, 0]}>
-                  <planeGeometry args={[0.00042, stemHeight]} />
-                  <meshBasicMaterial
-                    color={isSelected ? '#fbbf24' : '#00f0ff'}
-                    transparent
-                    opacity={0.75}
-                    depthWrite={false}
-                  />
-                </mesh>
-
-                <mesh position={[0, badgeCenterY, 0]}>
-                  <planeGeometry args={[badgeWidth, 0.007]} />
-                  <meshBasicMaterial
-                    color={isSelected ? '#271a03' : isHovered ? '#0a293d' : '#030a13'}
-                    transparent
-                    opacity={isSelected ? 0.96 : 0.9}
-                    depthWrite={false}
-                  />
-                </mesh>
-
-                <mesh position={[0, badgeCenterY + 0.0034, 0.0001]}>
-                  <planeGeometry args={[badgeWidth, 0.00055]} />
-                  <meshBasicMaterial
-                    color={isSelected ? '#fbbf24' : isHovered ? '#ffffff' : '#00f0ff'}
-                    transparent
-                    opacity={0.92}
-                    depthWrite={false}
-                  />
-                </mesh>
-
-                <Text
-                  position={[0, badgeCenterY - 0.0001, 0.00035]}
-                  sdfGlyphSize={128}
-                  fontSize={0.00305}
-                  letterSpacing={0.025}
-                  outlineWidth={0.00022}
-                  outlineColor="#01060d"
-                  color={isSelected ? '#fef08a' : isHovered ? '#ffffff' : '#f0f9ff'}
-                  anchorX="center"
-                  anchorY="middle"
-                >
-                  {tagText}
-                </Text>
-              </>
-            )}
-
-            {/* Ergonomic Native Pointer / Ray / Poke Hitbox */}
-            <mesh
-              position={[0, showLabelVisuals ? badgeCenterY * 0.55 : 0.002, 0]}
-              onClick={(e) => {
-                e.stopPropagation()
-                onSelectAircraft(ac)
-              }}
-              onPointerOver={(e) => {
-                e.stopPropagation()
-                setHoveredHex(ac.hex)
-              }}
-              onPointerOut={() => {
-                setHoveredHex((prev) => (prev === ac.hex ? null : prev))
-              }}
-            >
-              <boxGeometry
-                args={
-                  showLabelVisuals
-                    ? [Math.max(0.04, badgeWidth + 0.005), badgeCenterY + 0.011, 0.018]
-                    : [0.012, 0.008, 0.012]
-                }
-              />
-              <meshBasicMaterial transparent opacity={0} depthWrite={false} />
-            </mesh>
-          </group>
-        )
-      })}
+      {/* Auto-Staggered High-Resolution 128px-SDF Spatial Tags (Memoized + Shared Resources) */}
+      {visibleAircraft.map((ac) => (
+        <AircraftTag
+          key={ac.hex}
+          ac={ac}
+          tier={stemTierByHex.get(ac.hex) ?? 0}
+          isSelected={ac.hex === selectedHex}
+          isHovered={ac.hex === hoveredHex}
+          registerGroupRef={registerGroupRef}
+          onSelect={onSelectAircraft}
+          onHoverChange={handleHoverChange}
+        />
+      ))}
     </group>
   )
 }

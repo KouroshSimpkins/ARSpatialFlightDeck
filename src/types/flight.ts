@@ -51,6 +51,7 @@ export type TerrainReliefLevel = 0 | 4 | 8
 export type TrafficFilterMode = 'all' | 'terminal' | 'ils' | 'heavies'
 export type CorridorRunwayMode = 'auto' | '27' | '09' | 'off'
 export type DeckTiltPreset = 0 | 18 | 32
+export type AircraftColorMode = 'phase' | 'cyan'
 
 export interface RawAdsbAircraft {
   hex?: string
@@ -73,6 +74,8 @@ export interface RawAdsbAircraft {
   category?: string
   orig?: string
   dest?: string
+  seen_pos?: number
+  seen?: number
 }
 
 export interface RawAdsbResponse {
