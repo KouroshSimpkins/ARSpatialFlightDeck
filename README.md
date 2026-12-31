@@ -1,6 +1,6 @@
-# Spatial Flight Deck — EGLL Heathrow (WebXR for Meta Quest 3)
+# Spatial Flight Deck — Global Airports (WebXR for Meta Quest 3)
 
-A tabletop mixed-reality radar diorama of London Heathrow (EGLL). It shows live air traffic from [adsb.fi](https://adsb.fi) within 25 NM on real terrain, with OpenStreetMap buildings, ILS approach corridors and an inspectable 3D aircraft for each flight.
+A tabletop mixed-reality radar diorama defaulting to **London Heathrow (EGLL)** and switchable to **any airport worldwide**. It shows live air traffic from [adsb.fi](https://adsb.fi) within 25 NM on real 3D terrain, with OpenStreetMap buildings, generalized ILS approach corridors and an inspectable 3D aircraft for each flight.
 
 It runs in a normal browser window (desktop or Quest Browser panel). You can also switch it into full **Passthrough AR** or **Immersive VR** on a Meta Quest 3.
 
@@ -111,6 +111,7 @@ npm test          # run Vitest unit tests
 ### URL parameters
 | Param | Effect |
 |---|---|
+| `?airport=KSFO` | Opens directly centered on any built-in or custom ICAO airport (e.g. `KJFK`, `LOWI`, `VHHH`, `KSEA`) |
 | `?view=companion` | Opens the standalone 2D flight board / inspector window |
 | `?emulate` | Enables the built-in Meta Quest 3 WebXR emulator (desktop testing) |
 
@@ -128,30 +129,38 @@ src/
 ├── xr/
 │   └── xrStore.ts              # Shared @react-three/xr store config
 ├── components/
+│   ├── AirportPicker.tsx       # Searchable global airport picker + live ICAO lookup
 │   ├── CanvasErrorBoundary.tsx # WebGL / React error boundary recovery UI
 │   ├── RadarPlatform.tsx       # Glass base, range rings, bearing ticks, sweep, rim drag
-│   ├── TerrainAndThames.tsx    # DEM relief, contours, Thames, reservoirs, holds, airports
+│   ├── TerrainAndThames.tsx    # DEM relief, adaptive contours, water, holds, runways, airports
 │   ├── MergedBuildings.tsx     # Deduplicated OSM extrusions + sculpted landmarks (1 draw call)
-│   ├── ApproachCorridors.tsx   # 27L/R and 09L/R ILS funnels with auto-detection
+│   ├── ApproachCorridors.tsx   # Generalized multi-runway ILS funnels with auto-detection
 │   ├── AircraftAirspace.tsx    # Instanced aircraft, phase coloring, trails, tags, 60s vector
 │   ├── TelemetryCard.tsx       # 3D live/frozen inspection card with camera-side anchoring
-│   ├── CurvedSpatialHud.tsx    # Curved HUD control panel
+│   ├── CurvedSpatialHud.tsx    # Curved HUD control panel (+ XR airport quick-cycle)
 │   ├── DeckGrabBar.tsx         # Grab bar for moving the deck (camera-relative bounds)
 │   ├── FlightBoardPanel.tsx    # 2D flight strips + inspector (sidebar / pop-out)
 │   └── VrDome.tsx              # Starfield / grid dome for VR mode
 ├── data/
+│   ├── airports.ts             # 20 curated global airports + regional nearby fields
+│   ├── liveries.ts             # 60+ real-world airline multi-zone livery palettes
 │   ├── londonDem.ts            # Baked 160×160 elevation grid (Int16, base64)
 │   └── londonOsmData.ts        # Baked OSM building + reservoir footprints
 ├── hooks/
+│   ├── useAirportMapData.ts    # Bundled EGLL or live Terrarium DEM + OSM loader
 │   ├── useFlightTraffic.ts     # Sequential polling, failure backoff, simulator fallback
 │   └── usePreferences.ts       # localStorage preference persistence
-├── services/adsbService.ts     # adsb.fi client, normalization, Heathrow simulator
+├── services/
+│   ├── adsbService.ts          # Global adsb.fi client, normalization, procedural simulator
+│   └── geoDataService.ts       # Live Terrarium DEM tiles, Overpass OSM & ICAO lookup + IDB cache
 ├── utils/
-│   ├── aviation.ts             # Projection, altitude/filter math, type & operator matching
-│   ├── terrainDem.ts           # Lazy DEM decoding, bilinear sampling, relief height curve
-│   ├── aircraftGeometries.ts   # Procedural aircraft meshes (shared singleton cache)
+│   ├── aviation.ts             # Origin-relative projection, filters, type & operator matching
+│   ├── runwayMath.ts           # Generalized runway approaches, flow groups & ILS detection
+│   ├── terrainDem.ts           # DEM decoding, bilinear sampling, adaptive alpine relief curve
+│   ├── aircraftGeometries.ts   # Smooth LatheGeometry aircraft meshes with part-zone tags
+│   ├── liveryMaterial.ts       # Instanced PBR multi-zone airline livery shader patch
 │   └── companionSync.ts        # BroadcastChannel message types
-└── types/                      # Shared types + Troika typings
+└── types/                      # Shared airport, flight & Troika typings
 public/fonts/inter-600.woff     # Self-hosted font for offline SDF text
 ```
 

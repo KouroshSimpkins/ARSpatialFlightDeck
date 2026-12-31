@@ -1,16 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { AirportProfile } from '../types/airport'
 import type {
   AircraftRecord,
   DataSourceStatus,
   RawAdsbAircraft,
   TrailPoint,
 } from '../types/flight'
+import { EGLL_AIRPORT } from '../data/airports'
 import {
   fetchAdsbFiSnapshot,
   generateSimulatedAdsbSnapshot,
   normalizeRawAircraft,
 } from '../services/adsbService'
 import { deadReckonPosition } from '../utils/aviation'
+import { expandAirportRunways } from '../utils/runwayMath'
 
 const POLL_INTERVAL_MS = 2500
 const TRAIL_DURATION_MS = 30000
@@ -25,11 +28,11 @@ function buildSeededTrail(
   gsKts: number,
   headingDeg: number,
   vertRateFpm: number,
-  nowMs: number
+  nowMs: number,
+  airport: AirportProfile
 ): TrailPoint[] {
   const reverseHeading = (headingDeg + 180) % 360
   const points: TrailPoint[] = []
-  // Seed 30 seconds of historical dotted breadcrumbs so newly acquired aircraft immediately show a crisp 30s trail
   for (let i = TRAIL_DOT_STEPS; i >= 0; i--) {
     const ageSec = (i / TRAIL_DOT_STEPS) * 30
     const pos = deadReckonPosition(
@@ -40,7 +43,8 @@ function buildSeededTrail(
       gsKts,
       reverseHeading,
       -vertRateFpm,
-      ageSec
+      ageSec,
+      airport
     )
     points.push({
       lat: pos.lat,
@@ -53,7 +57,11 @@ function buildSeededTrail(
   return points
 }
 
-export function useFlightTraffic(forceSimulated = false, enabled = true) {
+export function useFlightTraffic(
+  forceSimulated = false,
+  enabled = true,
+  airport: AirportProfile = EGLL_AIRPORT
+) {
   const [aircraft, setAircraft] = useState<AircraftRecord[]>([])
   const [sourceStatus, setSourceStatus] = useState<DataSourceStatus>('connecting')
   const [lastUpdatedLabel, setLastUpdatedLabel] = useState<string>('--:--:--')
@@ -64,74 +72,88 @@ export function useFlightTraffic(forceSimulated = false, enabled = true) {
   const consecutiveFailuresRef = useRef<number>(0)
   const hadLiveFixRef = useRef<boolean>(false)
 
-  const ingestRawList = useCallback((rawList: RawAdsbAircraft[], status: DataSourceStatus) => {
-    const nowMono = performance.now()
-    const cutoffMs = nowMono - TRAIL_DURATION_MS
-    const nextRecords: AircraftRecord[] = []
-    const seenHex = new Set<string>()
+  const approaches = useMemo(() => expandAirportRunways(airport), [airport])
 
-    for (const raw of rawList) {
-      const normalized = normalizeRawAircraft(raw, nowMono)
-      if (!normalized) continue
+  // Reset trails & failure counters cleanly when switching airports
+  useEffect(() => {
+    trailsMapRef.current.clear()
+    consecutiveFailuresRef.current = 0
+    hadLiveFixRef.current = false
+    simStartMonoRef.current = performance.now()
+    setAircraft([])
+    setSourceStatus('connecting')
+    setFallbackReason(null)
+  }, [airport.icao])
 
-      seenHex.add(normalized.hex)
-      const prevTrail = trailsMapRef.current.get(normalized.hex)
+  const ingestRawList = useCallback(
+    (rawList: RawAdsbAircraft[], status: DataSourceStatus) => {
+      const nowMono = performance.now()
+      const cutoffMs = nowMono - TRAIL_DURATION_MS
+      const nextRecords: AircraftRecord[] = []
+      const seenHex = new Set<string>()
 
-      let updatedTrail: TrailPoint[]
-      if (!prevTrail || prevTrail.length === 0) {
-        updatedTrail = buildSeededTrail(
-          normalized.lat,
-          normalized.lon,
-          normalized.altFt,
-          normalized.onGround,
-          normalized.groundSpeedKts,
-          normalized.headingDeg,
-          normalized.verticalRateFpm,
-          nowMono
-        )
-      } else {
-        const pruned = prevTrail.filter((pt) => pt.timestampMs >= cutoffMs)
-        const lastPt = pruned[pruned.length - 1]
-        // Sub-sample midpoint between 2.5s polls so dotted 30s trail stays evenly spaced (~1.25s spacing = 24 dots)
-        if (lastPt && nowMono - lastPt.timestampMs > 1800) {
+      for (const raw of rawList) {
+        const normalized = normalizeRawAircraft(raw, nowMono, [], airport, approaches)
+        if (!normalized) continue
+
+        seenHex.add(normalized.hex)
+        const prevTrail = trailsMapRef.current.get(normalized.hex)
+
+        let updatedTrail: TrailPoint[]
+        if (!prevTrail || prevTrail.length === 0) {
+          updatedTrail = buildSeededTrail(
+            normalized.lat,
+            normalized.lon,
+            normalized.altFt,
+            normalized.onGround,
+            normalized.groundSpeedKts,
+            normalized.headingDeg,
+            normalized.verticalRateFpm,
+            nowMono,
+            airport
+          )
+        } else {
+          const pruned = prevTrail.filter((pt) => pt.timestampMs >= cutoffMs)
+          const lastPt = pruned[pruned.length - 1]
+          if (lastPt && nowMono - lastPt.timestampMs > 1800) {
+            pruned.push({
+              lat: (lastPt.lat + normalized.lat) * 0.5,
+              lon: (lastPt.lon + normalized.lon) * 0.5,
+              altFt: (lastPt.altFt + normalized.altFt) * 0.5,
+              onGround: normalized.onGround,
+              timestampMs: (lastPt.timestampMs + nowMono) * 0.5,
+            })
+          }
           pruned.push({
-            lat: (lastPt.lat + normalized.lat) * 0.5,
-            lon: (lastPt.lon + normalized.lon) * 0.5,
-            altFt: (lastPt.altFt + normalized.altFt) * 0.5,
+            lat: normalized.lat,
+            lon: normalized.lon,
+            altFt: normalized.altFt,
             onGround: normalized.onGround,
-            timestampMs: (lastPt.timestampMs + nowMono) * 0.5,
+            timestampMs: nowMono,
           })
+          updatedTrail = pruned
         }
-        pruned.push({
-          lat: normalized.lat,
-          lon: normalized.lon,
-          altFt: normalized.altFt,
-          onGround: normalized.onGround,
-          timestampMs: nowMono,
-        })
-        updatedTrail = pruned
+
+        trailsMapRef.current.set(normalized.hex, updatedTrail)
+        normalized.trail = updatedTrail
+        nextRecords.push(normalized)
       }
 
-      trailsMapRef.current.set(normalized.hex, updatedTrail)
-      normalized.trail = updatedTrail
-      nextRecords.push(normalized)
-    }
-
-    // Prune stale aircraft trails not seen in last poll
-    for (const key of trailsMapRef.current.keys()) {
-      if (!seenHex.has(key)) {
-        trailsMapRef.current.delete(key)
+      for (const key of trailsMapRef.current.keys()) {
+        if (!seenHex.has(key)) {
+          trailsMapRef.current.delete(key)
+        }
       }
-    }
 
-    // Keep deterministic ordering by hex for stable GPU instancing & tag rendering
-    nextRecords.sort((a, b) => a.hex.localeCompare(b.hex))
+      nextRecords.sort((a, b) => a.hex.localeCompare(b.hex))
 
-    setAircraft(nextRecords)
-    setSourceStatus(status)
-    const nowDate = new Date()
-    setLastUpdatedLabel(nowDate.toLocaleTimeString('en-GB', { hour12: false }))
-  }, [])
+      setAircraft(nextRecords)
+      setSourceStatus(status)
+      const nowDate = new Date()
+      setLastUpdatedLabel(nowDate.toLocaleTimeString('en-GB', { hour12: false }))
+    },
+    [airport, approaches]
+  )
 
   useEffect(() => {
     if (!enabled) return
@@ -154,7 +176,7 @@ export function useFlightTraffic(forceSimulated = false, enabled = true) {
         consecutiveFailuresRef.current = 0
         setFallbackReason(null)
         const elapsedSec = (performance.now() - simStartMonoRef.current) / 1000
-        const simRaw = generateSimulatedAdsbSnapshot(elapsedSec)
+        const simRaw = generateSimulatedAdsbSnapshot(elapsedSec, airport)
         if (active) ingestRawList(simRaw, 'simulated')
         scheduleNext(POLL_INTERVAL_MS)
         return
@@ -164,7 +186,7 @@ export function useFlightTraffic(forceSimulated = false, enabled = true) {
       const startMs = performance.now()
 
       try {
-        const liveRaw = await fetchAdsbFiSnapshot(inFlightAbort.signal)
+        const liveRaw = await fetchAdsbFiSnapshot(airport, inFlightAbort.signal)
         if (!active) return
 
         if (liveRaw.length > 0) {
@@ -175,9 +197,9 @@ export function useFlightTraffic(forceSimulated = false, enabled = true) {
         } else {
           consecutiveFailuresRef.current++
           if (!hadLiveFixRef.current || consecutiveFailuresRef.current >= LIVE_FAILURE_FALLBACK_THRESHOLD) {
-            setFallbackReason('No live aircraft in 25 NM range')
+            setFallbackReason(`No live traffic near ${airport.icao}`)
             const elapsedSec = (performance.now() - simStartMonoRef.current) / 1000
-            ingestRawList(generateSimulatedAdsbSnapshot(elapsedSec), 'simulated')
+            ingestRawList(generateSimulatedAdsbSnapshot(elapsedSec, airport), 'simulated')
           }
         }
       } catch (err) {
@@ -185,18 +207,16 @@ export function useFlightTraffic(forceSimulated = false, enabled = true) {
         consecutiveFailuresRef.current++
         const reason = err instanceof Error && err.message ? err.message : 'Feed unreachable'
 
-        // Avoid jarring live->sim flapping & trail wipes on a single transient blip
         if (!hadLiveFixRef.current || consecutiveFailuresRef.current >= LIVE_FAILURE_FALLBACK_THRESHOLD) {
           setFallbackReason(reason)
           const elapsedSec = (performance.now() - simStartMonoRef.current) / 1000
-          ingestRawList(generateSimulatedAdsbSnapshot(elapsedSec), 'simulated')
+          ingestRawList(generateSimulatedAdsbSnapshot(elapsedSec, airport), 'simulated')
         }
       } finally {
         inFlightAbort = null
       }
 
       if (!active) return
-      // Back off slightly if repeatedly failing while still recovering quickly
       const backoffMs =
         consecutiveFailuresRef.current >= LIVE_FAILURE_FALLBACK_THRESHOLD
           ? Math.min(8000, POLL_INTERVAL_MS + (consecutiveFailuresRef.current - LIVE_FAILURE_FALLBACK_THRESHOLD) * 1000)
@@ -212,7 +232,7 @@ export function useFlightTraffic(forceSimulated = false, enabled = true) {
       if (timerId !== null) window.clearTimeout(timerId)
       inFlightAbort?.abort()
     }
-  }, [enabled, forceSimulated, ingestRawList])
+  }, [airport, enabled, forceSimulated, ingestRawList])
 
   return {
     aircraft,

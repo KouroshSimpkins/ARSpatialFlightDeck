@@ -2,12 +2,17 @@ import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'rea
 import { useFrame } from '@react-three/fiber'
 import { Text } from '@react-three/drei'
 import * as THREE from 'three'
+import type { AirportProfile, RunwayApproach } from '../types/airport'
 import type { InspectionState } from '../types/flight'
-import { compassDirection, estimateEgllApproachEtaMin, isEmergencySquawk, latLonToNm } from '../utils/aviation'
-import { getSharedAircraftGeometryMap } from '../utils/aircraftGeometries'
+import { resolveAirlineLivery } from '../data/liveries'
+import { getAirlineLogoTexture } from '../utils/airlineBadge'
+import { compassDirection, isEmergencySquawk, latLonToNm } from '../utils/aviation'
+import { matchApproachRunway } from '../utils/runwayMath'
 import type { AircraftWorldTarget } from './AircraftAirspace'
 
 interface TelemetryCardProps {
+  airport: AirportProfile
+  approaches: RunwayApproach[]
   inspection: InspectionState | null
   isTargetInRange: boolean
   worldTargetsRef: MutableRefObject<Map<string, AircraftWorldTarget>>
@@ -21,6 +26,8 @@ interface TelemetryCardProps {
  * and automatic camera-right anchoring so it stays readable when walking around the diorama in AR.
  */
 export function TelemetryCard({
+  airport,
+  approaches,
   inspection,
   isTargetInRange,
   worldTargetsRef,
@@ -28,11 +35,14 @@ export function TelemetryCard({
   onClose,
 }: TelemetryCardProps) {
   const cardGroupRef = useRef<THREE.Group>(null)
-  const previewMeshRef = useRef<THREE.Mesh>(null)
   const [closeHovered, setCloseHovered] = useState(false)
   const [freezeHovered, setFreezeHovered] = useState(false)
 
-  const geometries = useMemo(() => getSharedAircraftGeometryMap(), [])
+  const logoTexture = useMemo(() => {
+    if (!inspection) return null
+    const cs = inspection.snapshot.callsign
+    return getAirlineLogoTexture(cs, resolveAirlineLivery(cs))
+  }, [inspection])
 
   const { leaderLineGeom, leaderLineMat, leaderLineObj } = useMemo(() => {
     const geom = new THREE.BufferGeometry()
@@ -64,10 +74,6 @@ export function TelemetryCard({
   useFrame((state, delta) => {
     if (!inspection || !cardGroupRef.current) return
     const dt = Math.min(delta, 0.05)
-
-    if (previewMeshRef.current) {
-      previewMeshRef.current.rotation.y += dt * 0.9
-    }
 
     state.camera.getWorldPosition(tmpCamPos)
 
@@ -122,9 +128,9 @@ export function TelemetryCard({
 
   const signalLost = !inspection.isFrozen && !isTargetInRange
   const isEmergency = isEmergencySquawk(s.squawk)
-  const { distNm, bearingDeg } = latLonToNm(s.lat, s.lon)
-  const etaMin = estimateEgllApproachEtaMin(s)
-  const rangeFromEgll = `${distNm.toFixed(1)} NM @ ${String(Math.round(bearingDeg)).padStart(3, '0')}° ${compassDirection(bearingDeg)} of EGLL`
+  const { distNm, bearingDeg } = latLonToNm(s.lat, s.lon, airport)
+  const etaMin = matchApproachRunway(s, airport, approaches)?.etaMin ?? null
+  const rangeFromAirport = `${distNm.toFixed(1)} NM @ ${String(Math.round(bearingDeg)).padStart(3, '0')}° ${compassDirection(bearingDeg)} of ${airport.icao}`
 
   const vertState =
     s.onGround
@@ -292,18 +298,13 @@ export function TelemetryCard({
           {s.operator}
         </Text>
 
-        {/* Rotating 3D Aircraft Silhouette Preview */}
-        <group position={[cardW * 0.5 - 0.021, cardH * 0.5 - 0.031, 0.009]} rotation={[0.28, 0, 0]}>
-          <mesh ref={previewMeshRef} geometry={geometries[s.category]} scale={1.55}>
-            <meshStandardMaterial
-              color={isEmergency ? '#ef4444' : '#fbbf24'}
-              emissive={isEmergency ? '#dc2626' : '#00f0ff'}
-              emissiveIntensity={0.45}
-              roughness={0.2}
-              metalness={0.4}
-            />
+        {/* Airline Brand Emblem Badge (256px crisp CanvasTexture) */}
+        {logoTexture && (
+          <mesh position={[cardW * 0.5 - 0.0195, cardH * 0.5 - 0.0305, 0.0007]}>
+            <planeGeometry args={[0.025, 0.025]} />
+            <meshBasicMaterial map={logoTexture} transparent toneMapped={false} />
           </mesh>
-        </group>
+        )}
 
         {/* 2. Aircraft Type, Registration & Range from EGLL */}
         <Text
@@ -325,7 +326,7 @@ export function TelemetryCard({
           anchorX="left"
           anchorY="middle"
         >
-          {`REG ${s.registration}  •  SQK ${s.squawk}  •  ${rangeFromEgll}`}
+          {`REG ${s.registration}  •  SQK ${s.squawk}  •  ${rangeFromAirport}`}
         </Text>
 
         {/* Divider Line */}

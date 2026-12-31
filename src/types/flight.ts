@@ -1,9 +1,11 @@
 export type AircraftCategory =
   | 'super_quad'
+  | 'heavy_747'
   | 'widebody_twin'
   | 'narrowbody_jet'
   | 'regional_jet'
   | 'turboprop'
+  | 'helicopter'
   | 'standard_delta'
 
 export interface TrailPoint {
@@ -49,9 +51,9 @@ export type DataSourceStatus = 'connecting' | 'live' | 'simulated'
 export type SpatialViewMode = 'passthrough' | 'vr'
 export type TerrainReliefLevel = 0 | 4 | 8
 export type TrafficFilterMode = 'all' | 'terminal' | 'ils' | 'heavies'
-export type CorridorRunwayMode = 'auto' | '27' | '09' | 'off'
+export type CorridorRunwayMode = string
 export type DeckTiltPreset = 0 | 18 | 32
-export type AircraftColorMode = 'phase' | 'cyan'
+export type AircraftColorMode = 'livery' | 'phase' | 'cyan'
 
 export interface RawAdsbAircraft {
   hex?: string

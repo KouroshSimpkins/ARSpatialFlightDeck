@@ -64,6 +64,19 @@ describe('adsbService normalization and simulator', () => {
       20000
     )
     expect(rejected).toBeNull()
+
+    // Reject ADS-B surface vehicles (C1/C2) and classify rotorcraft (A7) as helicopter
+    const groundVehicle = normalizeRawAircraft(
+      { hex: 'c10001', lat: EGLL_LAT, lon: EGLL_LON, category: 'C2', alt_baro: 'ground' },
+      20000
+    )
+    expect(groundVehicle).toBeNull()
+
+    const heli = normalizeRawAircraft(
+      { hex: 'a70001', flight: 'UKP15', lat: EGLL_LAT, lon: EGLL_LON, category: 'A7', alt_baro: 1200 },
+      20000
+    )
+    expect(heli?.category).toBe('helicopter')
   })
 
   it('generates a complete set of valid simulated Heathrow flights', () => {

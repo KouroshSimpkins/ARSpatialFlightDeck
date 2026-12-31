@@ -1,103 +1,130 @@
 import { useEffect, useMemo } from 'react'
 import { Text } from '@react-three/drei'
 import * as THREE from 'three'
+import type { AirportProfile, DemGridData, RunwayFlowGroup } from '../types/airport'
 import type { CorridorRunwayMode, TerrainReliefLevel } from '../types/flight'
-import { NM_TO_DIORAMA_M } from '../utils/aviation'
+import { DIORAMA_RADIUS_M, NM_TO_DIORAMA_M } from '../utils/aviation'
+import { glidepathFtPerNm } from '../utils/runwayMath'
 import { altitudeToDioramaY } from '../utils/terrainDem'
 
-interface CorridorSpec {
-  label: string
-  northNm: number
-  thresholdEastNm: number
-  eastDirSign: 1 | -1
-  labelPlacement: 'above' | 'below'
-}
-
-const WESTERLY_27_CORRIDORS: CorridorSpec[] = [
-  { label: 'ILS 27R • 3.0°', northNm: 0.45, thresholdEastNm: 0.8, eastDirSign: 1, labelPlacement: 'above' },
-  { label: 'ILS 27L • 3.0°', northNm: -0.31, thresholdEastNm: 0.76, eastDirSign: 1, labelPlacement: 'below' },
-]
-
-const EASTERLY_09_CORRIDORS: CorridorSpec[] = [
-  { label: 'ILS 09L • 3.0°', northNm: 0.45, thresholdEastNm: -1.3, eastDirSign: -1, labelPlacement: 'above' },
-  { label: 'ILS 09R • 3.0°', northNm: -0.31, thresholdEastNm: -1.22, eastDirSign: -1, labelPlacement: 'below' },
-]
-
 interface ApproachCorridorsProps {
+  airport: AirportProfile
+  flowGroups: RunwayFlowGroup[]
   mode: CorridorRunwayMode
-  detectedDir: '27' | '09'
+  detectedFlowId: string
+  dem: DemGridData
   reliefLevel: TerrainReliefLevel
 }
 
-/**
- * Semi-transparent volumetric green glidepath funnels (#22c55e, opacity 0.2).
- * Automatically adapts between EGLL Westerlies (27R/27L) and Easterlies (09L/09R) or manual selection.
- * Places parallel corridor labels cleanly above/below the outer funnel gate so they never overlap
- * while remaining visually distinct from aircraft tags.
- */
-export function ApproachCorridors({ mode, detectedDir, reliefLevel }: ApproachCorridorsProps) {
-  const activeDir: '27' | '09' | null = mode === 'off' ? null : mode === 'auto' ? detectedDir : mode
-  const specs = activeDir === '09' ? EASTERLY_09_CORRIDORS : WESTERLY_27_CORRIDORS
+interface LabelRenderSpec {
+  key: string
+  label: string
+  pos: [number, number, number]
+  rotY: number
+  anchorY: 'bottom' | 'top'
+}
 
-  const { funnelMeshGeom, gateLinesGeom } = useMemo(() => {
+/**
+ * Generalized semi-transparent volumetric green ILS glidepath funnels (#22c55e, opacity 0.2)
+ * supporting arbitrary runway headings, elevations, glideslopes, and multi-runway airports.
+ * Places box-free labels above/below parallel outer funnel gates (and staggers along-track for 3+ parallels),
+ * oriented cleanly down the glideslope.
+ */
+export function ApproachCorridors({
+  airport,
+  flowGroups,
+  mode,
+  detectedFlowId,
+  dem,
+  reliefLevel,
+}: ApproachCorridorsProps) {
+  const activeGroup = useMemo(() => {
+    if (mode === 'off' || flowGroups.length === 0) return null
+    const targetId = mode === 'auto' ? detectedFlowId : mode
+    return flowGroups.find((g) => g.id === targetId) ?? flowGroups[0] ?? null
+  }, [detectedFlowId, flowGroups, mode])
+
+  const { funnelMeshGeom, gateLinesGeom, labelSpecs } = useMemo(() => {
     const meshPositions: number[] = []
     const meshIndices: number[] = []
     const linePositions: number[] = []
+    const labels: LabelRenderSpec[] = []
 
-    if (!activeDir) {
+    if (!activeGroup || activeGroup.approaches.length === 0) {
       return {
         funnelMeshGeom: new THREE.BufferGeometry(),
         gateLinesGeom: new THREE.BufferGeometry(),
+        labelSpecs: labels,
       }
     }
 
     const steps = 15
     const maxDistNm = 15.0
+    const fieldElevFt = airport.elevationFt
+    const approaches = activeGroup.approaches
 
-    for (const corridor of specs) {
-      const zCenter = -corridor.northNm * NM_TO_DIORAMA_M
+    for (let idx = 0; idx < approaches.length; idx++) {
+      const app = approaches[idx]
       const baseVertexOffset = meshPositions.length / 3
+      const ftPerNm = glidepathFtPerNm(app.glideslopeDeg)
+
+      // Outbound axis in Three.js diorama XZ (+X = East, -Z = North)
+      const dirX = app.outboundEast
+      const dirZ = -app.outboundNorth
+      // Perpendicular lateral axis in XZ
+      const perpX = -dirZ
+      const perpZ = dirX
+
+      const thrX = app.thresholdEastNm * NM_TO_DIORAMA_M
+      const thrZ = -app.thresholdNorthNm * NM_TO_DIORAMA_M
 
       for (let i = 0; i <= steps; i++) {
         const distNm = (i / steps) * maxDistNm
-        const eastNm = corridor.thresholdEastNm + corridor.eastDirSign * distNm
-        const x = eastNm * NM_TO_DIORAMA_M
+        const distM = distNm * NM_TO_DIORAMA_M
+        const x = thrX + dirX * distM
+        const z = thrZ + dirZ * distM
 
-        const centerAltFt = 83 + distNm * 318.4
+        const centerAltFt = fieldElevFt + distNm * ftPerNm
         const vertHalfSpreadFt = 40 + distNm * 36
-        const horizHalfWidthM = 0.0007 + distNm * NM_TO_DIORAMA_M * 0.032
+        const horizHalfWidthM = 0.0007 + distM * 0.032
 
         const yLow = altitudeToDioramaY(
-          Math.max(85, centerAltFt - vertHalfSpreadFt),
+          Math.max(fieldElevFt + 10, centerAltFt - vertHalfSpreadFt),
           false,
           x,
-          zCenter,
-          reliefLevel
+          z,
+          reliefLevel,
+          dem,
+          fieldElevFt
         )
         const yHigh = altitudeToDioramaY(
           centerAltFt + vertHalfSpreadFt,
           false,
           x,
-          zCenter,
-          reliefLevel
+          z,
+          reliefLevel,
+          dem,
+          fieldElevFt
         )
 
-        const zLeft = zCenter - horizHalfWidthM
-        const zRight = zCenter + horizHalfWidthM
+        const lx = x - perpX * horizHalfWidthM
+        const lz = z - perpZ * horizHalfWidthM
+        const rx = x + perpX * horizHalfWidthM
+        const rz = z + perpZ * horizHalfWidthM
 
         meshPositions.push(
-          x, yLow, zLeft,
-          x, yLow, zRight,
-          x, yHigh, zRight,
-          x, yHigh, zLeft
+          lx, yLow, lz,
+          rx, yLow, rz,
+          rx, yHigh, rz,
+          lx, yHigh, lz
         )
 
         if (i > 0 && i % 3 === 0) {
           linePositions.push(
-            x, yLow, zLeft, x, yLow, zRight,
-            x, yLow, zRight, x, yHigh, zRight,
-            x, yHigh, zRight, x, yHigh, zLeft,
-            x, yHigh, zLeft, x, yLow, zLeft
+            lx, yLow, lz, rx, yLow, rz,
+            rx, yLow, rz, rx, yHigh, rz,
+            rx, yHigh, rz, lx, yHigh, lz,
+            lx, yHigh, lz, lx, yLow, lz
           )
         }
       }
@@ -115,6 +142,40 @@ export function ApproachCorridors({ mode, detectedDir, reliefLevel }: ApproachCo
           meshIndices.push(b, d, c)
         }
       }
+
+      // Label placement:
+      // - 1 runway: above at 15.2 NM
+      // - 2 parallel runways: idx 0 above, idx 1 below at 15.2 NM
+      // - 3+ parallel runways: alternate above/below AND stagger pairs inward (15.2, 11.4, 7.8 NM)
+      const isAbove = idx % 2 === 0
+      const staggerTier = Math.floor(idx / 2)
+      const labelDistNm = Math.max(6.0, maxDistNm + 0.2 - staggerTier * 3.8)
+      const labelDistM = labelDistNm * NM_TO_DIORAMA_M
+
+      const rawX = thrX + dirX * labelDistM
+      const rawZ = thrZ + dirZ * labelDistM
+      const lateralOffset = approaches.length > 1 ? (isAbove ? -0.004 : 0.004) : 0
+      const labelX = rawX + perpX * lateralOffset
+      const labelZ = rawZ + perpZ * lateralOffset
+
+      if (Math.hypot(labelX, labelZ) <= DIORAMA_RADIUS_M * 1.08) {
+        const lAltFt = fieldElevFt + labelDistNm * ftPerNm
+        const lSpreadFt = 40 + labelDistNm * 36
+        const labelY = isAbove
+          ? altitudeToDioramaY(lAltFt + lSpreadFt, false, labelX, labelZ, reliefLevel, dem, fieldElevFt) + 0.0028
+          : altitudeToDioramaY(Math.max(fieldElevFt + 10, lAltFt - lSpreadFt), false, labelX, labelZ, reliefLevel, dem, fieldElevFt) - 0.0028
+
+        // Face outbound so looking down the glideslope (in the landing direction) reads left-to-right
+        const rotY = -(app.approachHeadingDeg * Math.PI) / 180
+
+        labels.push({
+          key: `${airport.icao}-${app.ident}`,
+          label: app.label,
+          pos: [labelX, labelY, labelZ],
+          rotY,
+          anchorY: isAbove ? 'bottom' : 'top',
+        })
+      }
     }
 
     const fGeom = new THREE.BufferGeometry()
@@ -125,8 +186,8 @@ export function ApproachCorridors({ mode, detectedDir, reliefLevel }: ApproachCo
     const lGeom = new THREE.BufferGeometry()
     lGeom.setAttribute('position', new THREE.Float32BufferAttribute(linePositions, 3))
 
-    return { funnelMeshGeom: fGeom, gateLinesGeom: lGeom }
-  }, [activeDir, reliefLevel, specs])
+    return { funnelMeshGeom: fGeom, gateLinesGeom: lGeom, labelSpecs: labels }
+  }, [activeGroup, airport.elevationFt, airport.icao, dem, reliefLevel])
 
   useEffect(() => {
     return () => {
@@ -135,12 +196,7 @@ export function ApproachCorridors({ mode, detectedDir, reliefLevel }: ApproachCo
     }
   }, [funnelMeshGeom, gateLinesGeom])
 
-  if (!activeDir) return null
-
-  const sign = activeDir === '09' ? -1 : 1
-  const outerDistNm = 15.0
-  const outerCenterAltFt = 83 + outerDistNm * 318.4
-  const outerVertHalfSpreadFt = 40 + outerDistNm * 36
+  if (!activeGroup) return null
 
   return (
     <group>
@@ -158,33 +214,23 @@ export function ApproachCorridors({ mode, detectedDir, reliefLevel }: ApproachCo
         <lineBasicMaterial color="#4ade80" transparent opacity={0.38} depthWrite={false} />
       </lineSegments>
 
-      {specs.map((corridor) => {
-        const labelX = (corridor.thresholdEastNm + corridor.eastDirSign * (outerDistNm + 0.2)) * NM_TO_DIORAMA_M
-        const zCenter = -corridor.northNm * NM_TO_DIORAMA_M
-        const isAbove = corridor.labelPlacement === 'above'
-        const labelY = isAbove
-          ? altitudeToDioramaY(outerCenterAltFt + outerVertHalfSpreadFt, false, labelX, zCenter, reliefLevel) + 0.0028
-          : altitudeToDioramaY(Math.max(85, outerCenterAltFt - outerVertHalfSpreadFt), false, labelX, zCenter, reliefLevel) - 0.0028
-        const zOffset = isAbove ? -0.004 : 0.004
-
-        return (
-          <Text
-            key={corridor.label}
-            sdfGlyphSize={128}
-            position={[labelX, labelY, zCenter + zOffset]}
-            rotation={[0, (sign * Math.PI) / 2, 0]}
-            fontSize={0.0044}
-            outlineWidth={0.00025}
-            outlineColor="#020810"
-            color="#4ade80"
-            fillOpacity={0.95}
-            anchorX="center"
-            anchorY={isAbove ? 'bottom' : 'top'}
-          >
-            {corridor.label}
-          </Text>
-        )
-      })}
+      {labelSpecs.map((item) => (
+        <Text
+          key={item.key}
+          sdfGlyphSize={128}
+          position={item.pos}
+          rotation={[0, item.rotY, 0]}
+          fontSize={0.0044}
+          outlineWidth={0.00025}
+          outlineColor="#020810"
+          color="#4ade80"
+          fillOpacity={0.95}
+          anchorX="center"
+          anchorY={item.anchorY}
+        >
+          {item.label}
+        </Text>
+      ))}
     </group>
   )
 }

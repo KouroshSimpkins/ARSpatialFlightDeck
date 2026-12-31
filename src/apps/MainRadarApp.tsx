@@ -5,15 +5,24 @@ import { XR, useXR } from '@react-three/xr'
 import { configureTextBuilder } from 'troika-three-text'
 import * as THREE from 'three'
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
+import type { AirportProfile } from '../types/airport'
 import type { AircraftRecord, InspectionState, SpatialViewMode } from '../types/flight'
+import { BUILTIN_AIRPORTS, EGLL_AIRPORT, findBuiltinAirport } from '../data/airports'
+import { lookupCustomAirportByIcao } from '../services/geoDataService'
+import { useAirportMapData } from '../hooks/useAirportMapData'
 import { useFlightTraffic } from '../hooks/useFlightTraffic'
 import { usePreferences } from '../hooks/usePreferences'
 import {
   DEFAULT_DIORAMA_POS,
   DIORAMA_RADIUS_M,
-  detectActiveHeathrowRunwayDir,
   matchesTrafficFilter,
 } from '../utils/aviation'
+import {
+  buildRunwayFlowGroups,
+  detectActiveRunwayFlow,
+  expandAirportRunways,
+  matchApproachRunway,
+} from '../utils/runwayMath'
 import { createCompanionChannel, type CompanionMessage } from '../utils/companionSync'
 import { enableDesktopEmulator, xrStore } from '../xr/xrStore'
 import { RadarPlatform } from '../components/RadarPlatform'
@@ -27,6 +36,7 @@ import { TelemetryCard } from '../components/TelemetryCard'
 import { VrDome } from '../components/VrDome'
 import { FlightBoardPanel } from '../components/FlightBoardPanel'
 import { CanvasErrorBoundary } from '../components/CanvasErrorBoundary'
+import { AirportPicker } from '../components/AirportPicker'
 
 // Configure high-density 4096px / 128px-per-glyph SDF font atlas only when 3D radar app loads
 configureTextBuilder({
@@ -37,6 +47,8 @@ configureTextBuilder({
 })
 
 const DEFAULT_DESKTOP_CAMERA_POS: [number, number, number] = [0, 1.33, 0.14]
+// Curated quick-cycle airports for the 3D XR HUD button
+const XR_HUD_AIRPORT_CYCLE = ['EGLL', 'KJFK', 'KSFO', 'LOWI', 'VHHH', 'RJTT', 'KLAX', 'EHAM']
 
 function RendererAlphaSync({ viewMode }: { viewMode: SpatialViewMode }) {
   const { gl, scene } = useThree()
@@ -137,14 +149,49 @@ function NonXrOrbitControls({
 export default function MainRadarApp() {
   const [prefs, setPrefs] = usePreferences()
   const {
+    airportIcao,
     reliefLevel,
     trafficFilter,
     corridorMode,
     deckTiltDeg,
     showTrailsAndDrops,
+    showGroundTraffic,
     showSidebar,
     colorMode,
   } = prefs
+
+  // Resolve initial airport from ?airport= URL param or saved preference (async OSM lookup if custom ICAO)
+  const [airport, setAirport] = useState<AirportProfile>(() => {
+    const urlCode =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('airport')
+        : null
+    const desired = urlCode || airportIcao
+    return findBuiltinAirport(desired) ?? EGLL_AIRPORT
+  })
+
+  useEffect(() => {
+    const urlCode =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('airport')
+        : null
+    const desired = (urlCode || airportIcao || 'EGLL').trim().toUpperCase()
+    if (desired === airport.icao || findBuiltinAirport(desired)) return
+
+    let cancelled = false
+    void lookupCustomAirportByIcao(desired).then((resolved) => {
+      if (!cancelled && resolved) {
+        setAirport(resolved)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [airport.icao, airportIcao])
+
+  const { mapData, isLoadingMap } = useAirportMapData(airport)
+  const approaches = useMemo(() => expandAirportRunways(airport), [airport])
+  const flowGroups = useMemo(() => buildRunwayFlowGroups(approaches), [approaches])
 
   const [viewMode, setViewMode] = useState<SpatialViewMode>('passthrough')
   const [forceSimulated, setForceSimulated] = useState(false)
@@ -167,18 +214,37 @@ export default function MainRadarApp() {
   const [xrActive, setXrActive] = useState(false)
   const [xrNotice, setXrNotice] = useState<string | null>(null)
 
-  // Keep live refs synced with committed React state
+  useEffect(() => {
+    document.title = `Spatial Flight Deck — ${airport.icao} ${airport.name}`
+  }, [airport.icao, airport.name])
+
   useEffect(() => {
     livePosRef.current = dioramaPos
     liveYawRef.current = dioramaYaw
     liveScaleRef.current = dioramaScale
   }, [dioramaPos, dioramaScale, dioramaYaw])
 
-  const { aircraft, sourceStatus, lastUpdatedLabel, fallbackReason } = useFlightTraffic(forceSimulated)
-  const detectedRunwayDir = useMemo(() => detectActiveHeathrowRunwayDir(aircraft), [aircraft])
+  const { aircraft, sourceStatus, lastUpdatedLabel, fallbackReason } = useFlightTraffic(
+    forceSimulated,
+    true,
+    airport
+  )
+  const detectedFlowId = useMemo(
+    () => detectActiveRunwayFlow(aircraft, airport, flowGroups),
+    [aircraft, airport, flowGroups]
+  )
+  const isAlignedApproach = useCallback(
+    (ac: AircraftRecord) => matchApproachRunway(ac, airport, approaches) !== null,
+    [airport, approaches]
+  )
   const visibleCount = useMemo(
-    () => aircraft.filter((ac) => ac.hex === inspection?.hex || matchesTrafficFilter(ac, trafficFilter)).length,
-    [aircraft, inspection?.hex, trafficFilter]
+    () =>
+      aircraft.filter(
+        (ac) =>
+          ac.hex === inspection?.hex ||
+          matchesTrafficFilter(ac, trafficFilter, airport, isAlignedApproach, showGroundTraffic)
+      ).length,
+    [aircraft, airport, inspection?.hex, isAlignedApproach, showGroundTraffic, trafficFilter]
   )
   const isInspectedInRange = useMemo(
     () => (inspection ? aircraft.some((a) => a.hex === inspection.hex) : false),
@@ -187,8 +253,8 @@ export default function MainRadarApp() {
 
   const worldTargetsRef = useRef<Map<string, AircraftWorldTarget>>(new Map())
   const channelRef = useRef<BroadcastChannel | null>(null)
-  const latestTrafficRef = useRef({ aircraft, sourceStatus, lastUpdatedLabel, fallbackReason, inspection })
-  latestTrafficRef.current = { aircraft, sourceStatus, lastUpdatedLabel, fallbackReason, inspection }
+  const latestTrafficRef = useRef({ airport, aircraft, sourceStatus, lastUpdatedLabel, fallbackReason, inspection })
+  latestTrafficRef.current = { airport, aircraft, sourceStatus, lastUpdatedLabel, fallbackReason, inspection }
 
   useEffect(() => {
     const ch = createCompanionChannel()
@@ -201,6 +267,7 @@ export default function MainRadarApp() {
         const cur = latestTrafficRef.current
         ch.postMessage({
           type: 'TRAFFIC_STATE',
+          airport: cur.airport,
           aircraft: cur.aircraft,
           sourceStatus: cur.sourceStatus,
           lastUpdatedLabel: cur.lastUpdatedLabel,
@@ -229,10 +296,39 @@ export default function MainRadarApp() {
     } satisfies CompanionMessage)
   }, [])
 
+  const handleSelectAirport = useCallback(
+    (next: AirportProfile) => {
+      if (next.icao === airport.icao) return
+      setAirport(next)
+      setPrefs((p) => ({ ...p, airportIcao: next.icao, corridorMode: 'auto' }))
+      updateInspectionAndSync(null)
+      worldTargetsRef.current.clear()
+
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href)
+        if (next.icao === 'EGLL') {
+          url.searchParams.delete('airport')
+        } else {
+          url.searchParams.set('airport', next.icao)
+        }
+        window.history.replaceState({}, '', url.toString())
+      }
+    },
+    [airport.icao, setPrefs, updateInspectionAndSync]
+  )
+
+  const handleCycleAirport = useCallback(() => {
+    const idx = XR_HUD_AIRPORT_CYCLE.indexOf(airport.icao)
+    const nextCode = XR_HUD_AIRPORT_CYCLE[(idx + 1) % XR_HUD_AIRPORT_CYCLE.length]
+    const nextApt = findBuiltinAirport(nextCode) ?? BUILTIN_AIRPORTS[0]
+    handleSelectAirport(nextApt)
+  }, [airport.icao, handleSelectAirport])
+
   // Auto-update telemetry every 2.5s when in LIVE TRACK mode (isFrozen === false)
   useEffect(() => {
     channelRef.current?.postMessage({
       type: 'TRAFFIC_STATE',
+      airport,
       aircraft,
       sourceStatus,
       lastUpdatedLabel,
@@ -249,7 +345,7 @@ export default function MainRadarApp() {
         snapshot: { ...latest, trail: [...latest.trail] },
       })
     }
-  }, [aircraft, fallbackReason, inspection, lastUpdatedLabel, sourceStatus, updateInspectionAndSync])
+  }, [aircraft, airport, fallbackReason, inspection, lastUpdatedLabel, sourceStatus, updateInspectionAndSync])
 
   useEffect(() => {
     const unsub = xrStore.subscribe((state) => {
@@ -264,7 +360,6 @@ export default function MainRadarApp() {
     return unsub
   }, [])
 
-  // Live ref-driven rim rotation & scale (committed to React state when drag ends)
   const handleRotateDelta = useCallback((deltaYawRad: number) => {
     liveYawRef.current += deltaYawRad
     if (dioramaYawGroupRef.current) {
@@ -347,7 +442,6 @@ export default function MainRadarApp() {
     void xrStore.getState().session?.end()
   }, [])
 
-  // Selecting an aircraft defaults to LIVE TRACK (isFrozen: false)
   const selectAircraftLive = useCallback(
     (record: AircraftRecord) => {
       const stamp = new Date().toLocaleTimeString('en-GB', { hour12: false })
@@ -382,7 +476,6 @@ export default function MainRadarApp() {
     })
   }, [aircraft, inspection, updateInspectionAndSync])
 
-  // Desktop keyboard shortcuts (Esc clear, Space freeze/live, S split view, R reset view)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName
@@ -405,18 +498,13 @@ export default function MainRadarApp() {
   }, [handleResetTransform, handleToggleFreeze, inspection, setPrefs, updateInspectionAndSync])
 
   const cycleCorridorMode = useCallback(() => {
-    setPrefs((p) => ({
-      ...p,
-      corridorMode:
-        p.corridorMode === 'auto'
-          ? '27'
-          : p.corridorMode === '27'
-            ? '09'
-            : p.corridorMode === '09'
-              ? 'off'
-              : 'auto',
-    }))
-  }, [setPrefs])
+    const options = ['auto', ...flowGroups.map((g) => g.id), 'off']
+    setPrefs((p) => {
+      const curIdx = options.indexOf(p.corridorMode)
+      const nextMode = options[(curIdx + 1) % options.length]
+      return { ...p, corridorMode: nextMode }
+    })
+  }, [flowGroups, setPrefs])
 
   const cycleTrafficFilter = useCallback(() => {
     setPrefs((p) => ({
@@ -450,15 +538,23 @@ export default function MainRadarApp() {
     setPrefs((p) => ({ ...p, showTrailsAndDrops: !p.showTrailsAndDrops }))
   }, [setPrefs])
 
-  const toggleColorMode = useCallback(() => {
-    setPrefs((p) => ({ ...p, colorMode: p.colorMode === 'phase' ? 'cyan' : 'phase' }))
+  const toggleGroundTraffic = useCallback(() => {
+    setPrefs((p) => ({ ...p, showGroundTraffic: !p.showGroundTraffic }))
+  }, [setPrefs])
+
+  const cycleColorMode = useCallback(() => {
+    setPrefs((p) => ({
+      ...p,
+      colorMode: p.colorMode === 'livery' ? 'phase' : p.colorMode === 'phase' ? 'cyan' : 'livery',
+    }))
   }, [setPrefs])
 
   const handleOpenPopOutCompanion = useCallback(() => {
     const url = new URL(window.location.href)
     url.searchParams.set('view', 'companion')
+    url.searchParams.set('airport', airport.icao)
     window.open(url.toString(), 'sfd_companion_board', 'width=500,height=860')
-  }, [])
+  }, [airport.icao])
 
   const requestSpatialMode = useCallback(async (targetMode: SpatialViewMode, enterImmersiveXr: boolean) => {
     setViewMode(targetMode)
@@ -526,6 +622,12 @@ export default function MainRadarApp() {
 
   const localFrontOffsetZ = DIORAMA_RADIUS_M + 0.058
   const deckTiltRad = THREE.MathUtils.degToRad(deckTiltDeg)
+  const buildingCountLabel =
+    mapData.buildings.length > 0
+      ? `${mapData.buildings.length.toLocaleString()} OSM BUILDINGS`
+      : isLoadingMap
+        ? 'LOADING OSM…'
+        : 'LIVE TERRARIUM DEM'
 
   return (
     <div
@@ -535,11 +637,16 @@ export default function MainRadarApp() {
         {!xrActive && (
           <header className="top-bar">
             <div className="brand-block">
-              <div className="brand-kicker">SPATIAL RADAR • DEM + 2,636 OSM BUILDINGS</div>
-              <h1 className="brand-title">SPATIAL FLIGHT DECK — EGLL</h1>
+              <div className="brand-kicker">{`SPATIAL RADAR • DEM + ${buildingCountLabel}`}</div>
+              <h1 className="brand-title">{`SPATIAL FLIGHT DECK — ${airport.icao}`}</h1>
             </div>
 
             <div className="status-pills">
+              <AirportPicker
+                airport={airport}
+                isLoadingMap={isLoadingMap}
+                onSelectAirport={handleSelectAirport}
+              />
               <span
                 className={`feed-pill ${sourceStatus === 'live' ? 'is-live' : 'is-sim'}`}
                 title={fallbackReason ? `Live feed unavailable: ${fallbackReason}` : undefined}
@@ -548,10 +655,10 @@ export default function MainRadarApp() {
                   ? '● LIVE ADSB.FI'
                   : fallbackReason && !forceSimulated
                     ? `● SIM FALLBACK (${fallbackReason})`
-                    : '● SIMULATED EGLL'}
+                    : `● SIMULATED ${airport.icao}`}
               </span>
               <span className="meta-pill">
-                {`${visibleCount}/${aircraft.length} ACFT • RWY ${detectedRunwayDir} • 25 NM`}
+                {`${visibleCount}/${aircraft.length} ACFT • RWY ${detectedFlowId} • 25 NM`}
               </span>
             </div>
 
@@ -609,8 +716,8 @@ export default function MainRadarApp() {
               <strong>R</strong> Reset
             </span>
             <span>
-              <strong>Deck Controls:</strong> Drag <strong>Grab Bar</strong> to move • Drag outer rim to spin/scale •
-              HUD cycles <strong>ILS, Filter, Phase Color, Relief &amp; Tilt</strong>
+              <strong>Global Airports:</strong> Pick any hub or ICAO in the top bar (or <strong>APT</strong> on HUD) •
+              Drag <strong>Grab Bar</strong> to move • Drag outer rim to spin/scale
             </span>
           </footer>
         )}
@@ -672,19 +779,30 @@ export default function MainRadarApp() {
                           if (inspection) updateInspectionAndSync(null)
                         }}
                       />
-                      <TerrainAndThames reliefLevel={reliefLevel} />
-                      <MergedBuildings reliefLevel={reliefLevel} />
+                      <TerrainAndThames
+                        airport={airport}
+                        mapData={mapData}
+                        reliefLevel={reliefLevel}
+                      />
+                      <MergedBuildings mapData={mapData} reliefLevel={reliefLevel} />
                       <ApproachCorridors
+                        airport={airport}
+                        flowGroups={flowGroups}
                         mode={corridorMode}
-                        detectedDir={detectedRunwayDir}
+                        detectedFlowId={detectedFlowId}
+                        dem={mapData.dem}
                         reliefLevel={reliefLevel}
                       />
                       <AircraftAirspace
+                        airport={airport}
+                        approaches={approaches}
+                        dem={mapData.dem}
                         aircraft={aircraft}
                         selectedHex={inspection?.hex ?? null}
                         trafficFilter={trafficFilter}
                         reliefLevel={reliefLevel}
                         showTrailsAndDrops={showTrailsAndDrops}
+                        showGroundTraffic={showGroundTraffic}
                         colorMode={colorMode}
                         onSelectAircraft={selectAircraftLive}
                         worldTargetsRef={worldTargetsRef}
@@ -694,6 +812,8 @@ export default function MainRadarApp() {
 
                   {/* User-Facing Floating Curved HUD Glass */}
                   <CurvedSpatialHud
+                    airport={airport}
+                    isLoadingMap={isLoadingMap}
                     viewMode={viewMode}
                     xrActive={xrActive}
                     sourceStatus={sourceStatus}
@@ -702,23 +822,26 @@ export default function MainRadarApp() {
                     visibleCount={visibleCount}
                     lastUpdatedLabel={lastUpdatedLabel}
                     corridorMode={corridorMode}
-                    detectedRunwayDir={detectedRunwayDir}
+                    detectedFlowId={detectedFlowId}
                     trafficFilter={trafficFilter}
                     reliefLevel={reliefLevel}
                     deckTiltDeg={deckTiltDeg}
                     showTrailsAndDrops={showTrailsAndDrops}
+                    showGroundTraffic={showGroundTraffic}
                     colorMode={colorMode}
                     dioramaScale={dioramaScale}
                     frontOffsetZ={localFrontOffsetZ}
                     onSelectViewMode={(mode) => void requestSpatialMode(mode, false)}
                     onExitXrToWindow={handleExitXrToWindow}
                     onSummonInFrontOfCamera={handleSummonInFrontOfCamera}
+                    onCycleAirport={handleCycleAirport}
                     onCycleCorridorMode={cycleCorridorMode}
                     onCycleTrafficFilter={cycleTrafficFilter}
                     onCycleReliefLevel={cycleReliefLevel}
                     onCycleDeckTilt={cycleDeckTilt}
                     onToggleTrailsAndDrops={toggleTrailsAndDrops}
-                    onToggleColorMode={toggleColorMode}
+                    onToggleGroundTraffic={toggleGroundTraffic}
+                    onCycleColorMode={cycleColorMode}
                     onToggleForceSimulated={() => setForceSimulated((v) => !v)}
                     onScaleStep={handleScaleFactor}
                     onResetTransform={handleResetTransform}
@@ -735,6 +858,8 @@ export default function MainRadarApp() {
                   {/* Floating 3D Live/Frozen Inspection & Telemetry Info Display */}
                   {(!showSidebar || xrActive) && (
                     <TelemetryCard
+                      airport={airport}
+                      approaches={approaches}
                       inspection={inspection}
                       isTargetInRange={isInspectedInRange}
                       worldTargetsRef={worldTargetsRef}
@@ -752,6 +877,8 @@ export default function MainRadarApp() {
       {/* Inline Side-by-Side 2D High-DPI Telemetry & Flight Board Sidebar */}
       {!xrActive && showSidebar && (
         <FlightBoardPanel
+          airport={airport}
+          approaches={approaches}
           aircraft={aircraft}
           sourceStatus={sourceStatus}
           lastUpdatedLabel={lastUpdatedLabel}

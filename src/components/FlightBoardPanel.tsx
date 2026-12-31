@@ -1,15 +1,20 @@
 import { useMemo, useState } from 'react'
+import type { AirportProfile, RunwayApproach } from '../types/airport'
 import type { AircraftRecord, DataSourceStatus, InspectionState } from '../types/flight'
+import { resolveAirlineLivery } from '../data/liveries'
+import { AirlineLogoBadge } from './AirlineLogoBadge'
 import {
   compassDirection,
-  estimateEgllApproachEtaMin,
   isEmergencySquawk,
   latLonToNm,
 } from '../utils/aviation'
+import { expandAirportRunways, matchApproachRunway } from '../utils/runwayMath'
 
 type FilterTab = 'all' | 'airborne' | 'approach' | 'heavy' | 'widebody' | 'narrowbody'
 
 interface FlightBoardPanelProps {
+  airport: AirportProfile
+  approaches?: RunwayApproach[]
   aircraft: AircraftRecord[]
   sourceStatus: DataSourceStatus
   lastUpdatedLabel: string
@@ -24,6 +29,8 @@ interface FlightBoardPanelProps {
 }
 
 export function FlightBoardPanel({
+  airport,
+  approaches: approachesProp,
   aircraft,
   sourceStatus,
   lastUpdatedLabel,
@@ -39,6 +46,11 @@ export function FlightBoardPanel({
   const [filter, setFilter] = useState<FilterTab>('airborne')
   const [query, setQuery] = useState('')
 
+  const approaches = useMemo(
+    () => approachesProp ?? expandAirportRunways(airport),
+    [airport, approachesProp]
+  )
+
   const filteredAircraft = useMemo(() => {
     const q = query.trim().toUpperCase()
     return aircraft
@@ -46,11 +58,12 @@ export function FlightBoardPanel({
         if (filter === 'airborne' && ac.onGround) return false
         if (
           filter === 'approach' &&
-          (ac.onGround || ac.altFt > 6500 || ac.verticalRateFpm > -100)
+          matchApproachRunway(ac, airport, approaches) === null &&
+          (ac.onGround || ac.altFt - airport.elevationFt > 6500 || ac.verticalRateFpm > -100)
         ) {
           return false
         }
-        if (filter === 'heavy' && ac.category !== 'super_quad') return false
+        if (filter === 'heavy' && ac.category !== 'super_quad' && ac.category !== 'heavy_747') return false
         if (filter === 'widebody' && ac.category !== 'widebody_twin') return false
         if (filter === 'narrowbody' && ac.category !== 'narrowbody_jet') return false
 
@@ -70,11 +83,11 @@ export function FlightBoardPanel({
         if (a.onGround !== b.onGround) return a.onGround ? 1 : -1
         return a.altFt - b.altFt
       })
-  }, [aircraft, filter, query])
+  }, [aircraft, airport, approaches, filter, query])
 
   const s = inspection?.snapshot ?? null
-  const rangeInfo = s ? latLonToNm(s.lat, s.lon) : null
-  const etaMin = s ? estimateEgllApproachEtaMin(s) : null
+  const rangeInfo = s ? latLonToNm(s.lat, s.lon, airport) : null
+  const etaMin = s ? (matchApproachRunway(s, airport, approaches)?.etaMin ?? null) : null
   const isTargetInRange = useMemo(
     () => (inspection ? aircraft.some((a) => a.hex === inspection.hex) : false),
     [aircraft, inspection]
@@ -90,7 +103,7 @@ export function FlightBoardPanel({
             {isStandaloneWindow ? 'COMPANION TELEMETRY WINDOW • SYNCED' : 'TACTICAL TELEMETRY & FLIGHT STRIPS'}
           </div>
           <div className="fb-title-row">
-            <h2>EGLL FLIGHT BOARD</h2>
+            <h2>{`${airport.icao} FLIGHT BOARD`}</h2>
             <span
               className={`fb-status ${sourceStatus === 'live' ? 'live' : 'sim'}`}
               title={fallbackReason ? `Fallback reason: ${fallbackReason}` : undefined}
@@ -153,13 +166,22 @@ export function FlightBoardPanel({
               </div>
             </div>
 
-            <div className="fb-callsign-row">
-              <span className="fb-callsign">{s.callsign}</span>
-              <span className="fb-operator">{s.operator}</span>
-            </div>
-
-            <div className="fb-submeta">
-              {`${s.typeName} (${s.icaoType})  •  REG ${s.registration}  •  SQK ${s.squawk}  •  ${rangeInfo ? `${rangeInfo.distNm.toFixed(1)} NM ${compassDirection(rangeInfo.bearingDeg)} of EGLL` : ''}`}
+            <div className="fb-insp-identity">
+              <AirlineLogoBadge callsign={s.callsign} livery={resolveAirlineLivery(s.callsign)} size={48} />
+              <div className="fb-insp-id-text">
+                <div className="fb-callsign-row">
+                  <span className="fb-callsign">{s.callsign}</span>
+                  <span className="fb-operator">{s.operator}</span>
+                </div>
+                <div className="fb-submeta">
+                  {`${s.typeName} (${s.icaoType})  •  REG ${s.registration}  •  SQK ${s.squawk}`}
+                </div>
+                {rangeInfo && (
+                  <div className="fb-submeta fb-submeta-range">
+                    {`${rangeInfo.distNm.toFixed(1)} NM @ ${String(Math.round(rangeInfo.bearingDeg)).padStart(3, '0')}° ${compassDirection(rangeInfo.bearingDeg)} of ${airport.icao}`}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="fb-metrics-grid">
@@ -243,6 +265,7 @@ export function FlightBoardPanel({
         {filteredAircraft.map((ac) => {
           const isSelected = inspection?.hex === ac.hex
           const stripEmergency = isEmergencySquawk(ac.squawk)
+          const livery = resolveAirlineLivery(ac.callsign)
           const vArrow =
             ac.onGround ? 'GND' : ac.verticalRateFpm > 180 ? '▲' : ac.verticalRateFpm < -180 ? '▼' : '—'
           return (
@@ -250,6 +273,7 @@ export function FlightBoardPanel({
               key={ac.hex}
               type="button"
               className={`fb-strip ${isSelected ? 'selected' : ''} ${stripEmergency ? 'emergency' : ''}`}
+              style={{ borderLeft: `3px solid ${stripEmergency ? '#ef4444' : livery.tail}` }}
               onClick={() => onSelectAircraft(ac)}
             >
               <div className="fb-strip-main">

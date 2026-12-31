@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import * as THREE from 'three'
+import type { AirportMapData, DemGridData } from '../types/airport'
 import type { TerrainReliefLevel } from '../types/flight'
-import { OSM_BUILDINGS } from '../data/londonOsmData'
 import {
   DIORAMA_RADIUS_M,
   NM_TO_DIORAMA_M,
@@ -22,7 +22,7 @@ interface LandmarkExclusion {
   minHeightM: number
 }
 
-// Deduplicate raw OSM extrusions where custom multi-tier sculpted landmarks are placed
+// Deduplicate raw OSM extrusions where custom multi-tier sculpted London landmarks are placed
 const SCULPTED_EXCLUSIONS: LandmarkExclusion[] = [
   { ...latLonToNm(51.5045, -0.0865), radiusNm: 0.065, minHeightM: 120 }, // The Shard
   { ...latLonToNm(51.5145, -0.0803), radiusNm: 0.045, minHeightM: 120 }, // The Gherkin
@@ -75,10 +75,6 @@ function pushQuad(
   }
 }
 
-/**
- * Appends an arbitrary N-sided prism tier (e.g. octagonal Gherkin tiers, square Shard tiers, triangular ATC cab)
- * with tapered top/bottom radii into the single merged 1-draw-call BufferGeometry.
- */
 function appendTaperedTier(
   positions: number[],
   uvs: number[],
@@ -124,84 +120,80 @@ function appendTaperedTier(
   }
 }
 
-/**
- * Appends all multi-tier sculpted iconic London & Heathrow architectural silhouettes
- * into the same single merged BufferGeometry (0 additional draw calls).
- */
-function appendSculptedLandmarks(
+function appendSculptedLondonLandmarks(
   positions: number[],
   uvs: number[],
   faceDims: number[],
   landmarks: number[],
-  reliefSlopes: number[]
+  reliefSlopes: number[],
+  dem: DemGridData
 ) {
   const gY = TERRAIN_BASE_THICKNESS
 
-  // 1. The Shard (310m crystalline tapered spire at London Bridge)
+  // 1. The Shard
   {
     const [cx, cz] = latLonToDioramaXZ(51.5045, -0.0865)
-    const slope = getTerrainReliefSlopeAtXZ(cx, cz)
+    const slope = getTerrainReliefSlopeAtXZ(cx, cz, dem)
     const hTotal = buildingMetersToDioramaHeight(310)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY, gY + hTotal * 0.45, 0.0011, 0.00075, 4, slope, 0.35, false)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY + hTotal * 0.45, gY + hTotal * 0.82, 0.00075, 0.00035, 4, slope, 0.35, false)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY + hTotal * 0.82, gY + hTotal, 0.00035, 0.00005, 4, slope, 0.35, false)
   }
 
-  // 2. 30 St Mary Axe — The Gherkin (180m curved bullet tower in City of London)
+  // 2. The Gherkin
   {
     const [cx, cz] = latLonToDioramaXZ(51.5145, -0.0803)
-    const slope = getTerrainReliefSlopeAtXZ(cx, cz)
+    const slope = getTerrainReliefSlopeAtXZ(cx, cz, dem)
     const hTotal = buildingMetersToDioramaHeight(180)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY, gY + hTotal * 0.38, 0.00062, 0.00078, 8, slope, 0, false)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY + hTotal * 0.38, gY + hTotal * 0.78, 0.00078, 0.00052, 8, slope, 0, false)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY + hTotal * 0.78, gY + hTotal, 0.00052, 0.00012, 8, slope, 0, true)
   }
 
-  // 3. 122 Leadenhall — The Cheesegrater (225m tapered wedge)
+  // 3. The Cheesegrater
   {
     const [cx, cz] = latLonToDioramaXZ(51.5138, -0.0821)
-    const slope = getTerrainReliefSlopeAtXZ(cx, cz)
+    const slope = getTerrainReliefSlopeAtXZ(cx, cz, dem)
     const hTotal = buildingMetersToDioramaHeight(225)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY, gY + hTotal, 0.00085, 0.00038, 4, slope, 0.78, true)
   }
 
-  // 4. 20 Fenchurch — Walkie-Talkie (160m upward-flaring Sky Garden crown)
+  // 4. Walkie-Talkie
   {
     const [cx, cz] = latLonToDioramaXZ(51.5114, -0.0835)
-    const slope = getTerrainReliefSlopeAtXZ(cx, cz)
+    const slope = getTerrainReliefSlopeAtXZ(cx, cz, dem)
     const hTotal = buildingMetersToDioramaHeight(160)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY, gY + hTotal * 0.65, 0.00062, 0.00072, 4, slope, 0.75, false)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY + hTotal * 0.65, gY + hTotal, 0.00072, 0.00095, 4, slope, 0.75, true)
   }
 
-  // 5. One Canada Square — Canary Wharf (235m obelisk + signature pyramid roof)
+  // 5. One Canada Square
   {
     const [cx, cz] = latLonToDioramaXZ(51.505, -0.0196)
-    const slope = getTerrainReliefSlopeAtXZ(cx, cz)
+    const slope = getTerrainReliefSlopeAtXZ(cx, cz, dem)
     const hTotal = buildingMetersToDioramaHeight(235)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY, gY + hTotal * 0.84, 0.00082, 0.0008, 4, slope, Math.PI * 0.25, false)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY + hTotal * 0.84, gY + hTotal, 0.0008, 0.00004, 4, slope, Math.PI * 0.25, false)
   }
 
-  // 6. Heathrow 87m ATC Control Tower (slender mast + flared triangular cab right at EGLL CTA)
+  // 6. Heathrow ATC Control Tower
   {
     const [cx, cz] = latLonToDioramaXZ(51.4719, -0.453)
-    const slope = getTerrainReliefSlopeAtXZ(cx, cz)
+    const slope = getTerrainReliefSlopeAtXZ(cx, cz, dem)
     const hTotal = buildingMetersToDioramaHeight(92)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY, gY + hTotal * 0.76, 0.00028, 0.00024, 6, slope, 0, false)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY + hTotal * 0.76, gY + hTotal * 0.94, 0.00032, 0.00062, 3, slope, 0.5, true)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY + hTotal * 0.94, gY + hTotal * 1.15, 0.0001, 0.00003, 4, slope, 0, false)
   }
 
-  // 7. Wembley Stadium Bowl & Tilted Arch (133m arch NW of Central London)
+  // 7. Wembley Stadium Bowl & Arch
   {
     const [cx, cz] = latLonToDioramaXZ(51.556, -0.2796)
-    const slope = getTerrainReliefSlopeAtXZ(cx, cz)
+    const slope = getTerrainReliefSlopeAtXZ(cx, cz, dem)
     const bowlH = buildingMetersToDioramaHeight(52)
     const archH = buildingMetersToDioramaHeight(133)
     appendTaperedTier(positions, uvs, faceDims, landmarks, reliefSlopes, cx, cz, gY, gY + bowlH, 0.0018, 0.0021, 12, slope, 0, false)
 
-    // Iconic Wembley Arch spanning over the stadium
     const archSegs = 10
     const spanR = 0.0023
     for (let i = 0; i < archSegs; i++) {
@@ -233,13 +225,18 @@ function appendSculptedLandmarks(
   }
 }
 
-export function MergedBuildings({ reliefLevel }: { reliefLevel: TerrainReliefLevel }) {
-  const matRef = useRef<THREE.ShaderMaterial>(null)
+interface MergedBuildingsProps {
+  mapData: AirportMapData
+  reliefLevel: TerrainReliefLevel
+}
 
-  // Extrudes all real OpenStreetMap polygon footprints (deduplicated against sculpted landmarks)
-  // + 7 multi-tier sculpted landmarks ONCE into ONE BufferGeometry + ONE ShaderMaterial (1 draw call).
-  // Relief toggling updates only the uReliefLevel GPU uniform (0 ms, 0 allocations, 0 leaks).
-  const { mergedGeometry, buildingShader } = useMemo(() => {
+export function MergedBuildings({ mapData, reliefLevel }: MergedBuildingsProps) {
+  const matRef = useRef<THREE.ShaderMaterial>(null)
+  const { buildings, dem, includeLondonLandmarks } = mapData
+
+  // Extrudes all OSM polygon footprints (+ optional sculpted hero landmarks) ONCE per airport
+  // into ONE single BufferGeometry + ONE ShaderMaterial (1 WebGL draw call).
+  const { mergedGeometry, buildingShader, hasGeometry } = useMemo(() => {
     const positions: number[] = []
     const uvs: number[] = []
     const faceDims: number[] = []
@@ -249,16 +246,16 @@ export function MergedBuildings({ reliefLevel }: { reliefLevel: TerrainReliefLev
     const maxR = DIORAMA_RADIUS_M * 0.975
     const baseY = TERRAIN_BASE_THICKNESS - 0.00015
 
-    for (const b of OSM_BUILDINGS) {
+    for (const b of buildings) {
       if (b.pts.length < 3) continue
-      if (isOverlappingSculptedLandmark(b.pts, b.h)) continue
+      if (includeLondonLandmarks && isOverlappingSculptedLandmark(b.pts, b.h)) continue
 
       const [e0, n0] = b.pts[0]
       const cx0 = e0 * NM_TO_DIORAMA_M
       const cz0 = -n0 * NM_TO_DIORAMA_M
       if (Math.hypot(cx0, cz0) > maxR) continue
 
-      const slope = getTerrainReliefSlopeAtXZ(cx0, cz0)
+      const slope = getTerrainReliefSlopeAtXZ(cx0, cz0, dem)
       const h = buildingMetersToDioramaHeight(b.h)
       const topY = baseY + h
       const lm = b.lm
@@ -267,7 +264,6 @@ export function MergedBuildings({ reliefLevel }: { reliefLevel: TerrainReliefLev
         ([eNm, nNm]) => new THREE.Vector2(eNm * NM_TO_DIORAMA_M, -nNm * NM_TO_DIORAMA_M)
       )
 
-      // Extrude vertical perimeter walls
       for (let i = 0; i < contour.length; i++) {
         const pA = contour[i]
         const pB = contour[(i + 1) % contour.length]
@@ -291,7 +287,6 @@ export function MergedBuildings({ reliefLevel }: { reliefLevel: TerrainReliefLev
         )
       }
 
-      // Triangulate roof footprint (handles concave Heathrow terminals T2/T3/T4/T5 & Windsor Castle)
       const tris = THREE.ShapeUtils.triangulateShape(contour, [])
       for (const [i0, i1, i2] of tris) {
         const v0 = contour[i0]
@@ -307,18 +302,22 @@ export function MergedBuildings({ reliefLevel }: { reliefLevel: TerrainReliefLev
       }
     }
 
-    appendSculptedLandmarks(positions, uvs, faceDims, landmarks, reliefSlopes)
+    if (includeLondonLandmarks) {
+      appendSculptedLondonLandmarks(positions, uvs, faceDims, landmarks, reliefSlopes, dem)
+    }
 
     const geom = new THREE.BufferGeometry()
-    geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-    geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
-    geom.setAttribute('aFaceDim', new THREE.Float32BufferAttribute(faceDims, 2))
-    geom.setAttribute('aLandmark', new THREE.Float32BufferAttribute(landmarks, 1))
-    geom.setAttribute('aReliefSlope', new THREE.Float32BufferAttribute(reliefSlopes, 1))
+    if (positions.length > 0) {
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+      geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
+      geom.setAttribute('aFaceDim', new THREE.Float32BufferAttribute(faceDims, 2))
+      geom.setAttribute('aLandmark', new THREE.Float32BufferAttribute(landmarks, 1))
+      geom.setAttribute('aReliefSlope', new THREE.Float32BufferAttribute(reliefSlopes, 1))
+    }
 
     const shader = {
       uniforms: {
-        uReliefLevel: { value: 4.0 },
+        uReliefLevel: { value: reliefLevel },
         uEdgeColor: { value: new THREE.Color('#00f0ff') },
         uLandmarkColor: { value: new THREE.Color('#bae6fd') },
         uBodyColor: { value: new THREE.Color('#072236') },
@@ -365,8 +364,9 @@ export function MergedBuildings({ reliefLevel }: { reliefLevel: TerrainReliefLev
       `,
     }
 
-    return { mergedGeometry: geom, buildingShader: shader }
-  }, [])
+    return { mergedGeometry: geom, buildingShader: shader, hasGeometry: positions.length > 0 }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [buildings, dem, includeLondonLandmarks])
 
   // Update GPU uniform synchronously when reliefLevel changes (zero geometry rebuild)
   useEffect(() => {
@@ -375,12 +375,13 @@ export function MergedBuildings({ reliefLevel }: { reliefLevel: TerrainReliefLev
     }
   }, [reliefLevel])
 
-  // Dispose geometry on unmount
   useEffect(() => {
     return () => {
       mergedGeometry.dispose()
     }
   }, [mergedGeometry])
+
+  if (!hasGeometry) return null
 
   return (
     <mesh geometry={mergedGeometry}>

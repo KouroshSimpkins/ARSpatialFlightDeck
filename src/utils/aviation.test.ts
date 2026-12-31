@@ -120,15 +120,21 @@ describe('dead reckoning, categorization, filtering & runway detection', () => {
     expect(next.altFt).toBe(83)
   })
 
-  it('classifies all 6 aircraft categories correctly', () => {
+  it('classifies all 8 aircraft categories correctly', () => {
     expect(matchAircraftCategory('A388').category).toBe('super_quad')
+    expect(matchAircraftCategory('B748').category).toBe('heavy_747')
+    expect(matchAircraftCategory('B744').category).toBe('heavy_747')
     expect(matchAircraftCategory('B77W').category).toBe('widebody_twin')
     expect(matchAircraftCategory('A20N').category).toBe('narrowbody_jet')
     expect(matchAircraftCategory('E190').category).toBe('regional_jet')
     expect(matchAircraftCategory('DH8D').category).toBe('turboprop')
+    expect(matchAircraftCategory('A139').category).toBe('helicopter')
+    expect(matchAircraftCategory(undefined, undefined, undefined, 'A7').category).toBe('helicopter')
+    expect(matchAircraftCategory(undefined, 'Airbus Helicopters H135').category).toBe('helicopter')
     expect(matchAircraftCategory('GLF6').category).toBe('standard_delta')
     // Fallback by description / registration
     expect(matchAircraftCategory(undefined, 'Airbus A380-800').category).toBe('super_quad')
+    expect(matchAircraftCategory(undefined, 'Boeing 747-8F').category).toBe('heavy_747')
     expect(matchAircraftCategory(undefined, undefined, 'G-XWBA').category).toBe('widebody_twin')
   })
 
@@ -196,5 +202,16 @@ describe('dead reckoning, categorization, filtering & runway detection', () => {
     expect(isEmergencySquawk('7600')).toBe(true)
     expect(isEmergencySquawk('7500')).toBe(true)
     expect(isEmergencySquawk('4215')).toBe(false)
+  })
+
+  it('hides parked/taxiing ground aircraft when showGroundTraffic is false while keeping fast rollouts', () => {
+    const parked = makeAircraft({ onGround: true, groundSpeedKts: 8 })
+    const rollout = makeAircraft({ onGround: true, groundSpeedKts: 85 })
+    const airborne = makeAircraft({ onGround: false, groundSpeedKts: 180 })
+
+    expect(matchesTrafficFilter(parked, 'all', undefined, undefined, false)).toBe(false)
+    expect(matchesTrafficFilter(rollout, 'all', undefined, undefined, false)).toBe(true)
+    expect(matchesTrafficFilter(airborne, 'all', undefined, undefined, false)).toBe(true)
+    expect(matchesTrafficFilter(parked, 'all', undefined, undefined, true)).toBe(true)
   })
 })

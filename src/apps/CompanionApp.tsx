@@ -1,15 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { AirportProfile } from '../types/airport'
 import type { AircraftRecord, DataSourceStatus, InspectionState } from '../types/flight'
+import { EGLL_AIRPORT, findBuiltinAirport } from '../data/airports'
 import { useFlightTraffic } from '../hooks/useFlightTraffic'
 import { createCompanionChannel, type CompanionMessage } from '../utils/companionSync'
 import { FlightBoardPanel } from '../components/FlightBoardPanel'
 
 const SYNC_GRACE_MS = 1600
 
+function getInitialCompanionAirport(): AirportProfile {
+  if (typeof window !== 'undefined') {
+    const param = new URLSearchParams(window.location.search).get('airport')
+    if (param) {
+      const found = findBuiltinAirport(param)
+      if (found) return found
+    }
+  }
+  return EGLL_AIRPORT
+}
+
 export default function CompanionApp() {
-  // Only poll adsb.fi locally if no main radar window answers BroadcastChannel within SYNC_GRACE_MS
   const [standaloneFallback, setStandaloneFallback] = useState(false)
+  const [airport, setAirport] = useState<AirportProfile>(() => getInitialCompanionAirport())
   const [syncedState, setSyncedState] = useState<{
+    airport?: AirportProfile
     aircraft: AircraftRecord[]
     sourceStatus: DataSourceStatus
     lastUpdatedLabel: string
@@ -19,10 +33,13 @@ export default function CompanionApp() {
   const channelRef = useRef<BroadcastChannel | null>(null)
   const receivedSyncRef = useRef(false)
 
-  const fallbackTraffic = useFlightTraffic(false, standaloneFallback)
+  const fallbackTraffic = useFlightTraffic(false, standaloneFallback, airport)
 
   useEffect(() => {
-    document.title = 'EGLL Flight Board — Side-by-Side Companion'
+    document.title = `${airport.icao} Flight Board — Side-by-Side Companion`
+  }, [airport.icao])
+
+  useEffect(() => {
     const ch = createCompanionChannel()
     channelRef.current = ch
 
@@ -36,7 +53,11 @@ export default function CompanionApp() {
       if (msg.type === 'TRAFFIC_STATE') {
         receivedSyncRef.current = true
         setStandaloneFallback(false)
+        if (msg.airport) {
+          setAirport(msg.airport)
+        }
         setSyncedState({
+          airport: msg.airport,
           aircraft: msg.aircraft,
           sourceStatus: msg.sourceStatus,
           lastUpdatedLabel: msg.lastUpdatedLabel,
@@ -61,12 +82,12 @@ export default function CompanionApp() {
     }
   }, [])
 
+  const activeAirport = syncedState?.airport ?? airport
   const activeAircraft = syncedState?.aircraft ?? fallbackTraffic.aircraft
   const activeStatus = syncedState?.sourceStatus ?? fallbackTraffic.sourceStatus
   const activeUpdated = syncedState?.lastUpdatedLabel ?? fallbackTraffic.lastUpdatedLabel
   const activeFallbackReason = syncedState ? syncedState.fallbackReason ?? null : fallbackTraffic.fallbackReason
 
-  // Auto-update LIVE TRACK telemetry on companion if standalone
   useEffect(() => {
     if (!inspection || inspection.isFrozen) return
     const latest = activeAircraft.find((a) => a.hex === inspection.hex)
@@ -119,6 +140,7 @@ export default function CompanionApp() {
   return (
     <div className="companion-root">
       <FlightBoardPanel
+        airport={activeAirport}
         aircraft={activeAircraft}
         sourceStatus={activeStatus}
         lastUpdatedLabel={activeUpdated}

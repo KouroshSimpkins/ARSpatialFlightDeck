@@ -22,25 +22,29 @@ describe('loadSavedPreferences', () => {
     expect(loadSavedPreferences()).toEqual(DEFAULT_PREFS)
   })
 
-  it('validates and sanitizes persisted preference fields', () => {
+  it('validates and sanitizes persisted preference fields including airportIcao', () => {
     store.set(
       'spatial_flight_deck_prefs_v1',
       JSON.stringify({
+        airportIcao: 'ksfo',
         reliefLevel: 8,
         trafficFilter: 'ils',
-        corridorMode: '09',
+        corridorMode: '28',
         deckTiltDeg: 32,
         showTrailsAndDrops: false,
+        showGroundTraffic: true,
         showSidebar: true,
         colorMode: 'cyan',
       })
     )
     expect(loadSavedPreferences()).toEqual({
+      airportIcao: 'KSFO',
       reliefLevel: 8,
       trafficFilter: 'ils',
-      corridorMode: '09',
+      corridorMode: '28',
       deckTiltDeg: 32,
       showTrailsAndDrops: false,
+      showGroundTraffic: true,
       showSidebar: true,
       colorMode: 'cyan',
     })
@@ -49,9 +53,10 @@ describe('loadSavedPreferences', () => {
     store.set(
       'spatial_flight_deck_prefs_v1',
       JSON.stringify({
+        airportIcao: 'INVALID_CODE!!',
         reliefLevel: 99,
         trafficFilter: 'unknown',
-        corridorMode: '18',
+        corridorMode: '',
         deckTiltDeg: 45,
         colorMode: 'rainbow',
       })

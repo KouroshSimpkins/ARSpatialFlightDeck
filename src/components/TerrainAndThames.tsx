@@ -1,9 +1,8 @@
 import { useEffect, useMemo } from 'react'
 import { Text } from '@react-three/drei'
 import * as THREE from 'three'
+import type { AirportMapData, AirportProfile } from '../types/airport'
 import type { TerrainReliefLevel } from '../types/flight'
-import { DEM_GRID_SIZE, DEM_HALF_SPAN_NM } from '../data/londonDem'
-import { OSM_RESERVOIRS } from '../data/londonOsmData'
 import {
   DIORAMA_RADIUS_M,
   NM_TO_DIORAMA_M,
@@ -12,64 +11,10 @@ import {
 import {
   TERRAIN_BASE_THICKNESS,
   TERRAIN_FLAT_OFFSET,
-  getDemGridArray,
   getTerrainHeightAtXZ,
   getTerrainReliefSlopeAtXZ,
   sampleDemMetersAtNm,
 } from '../utils/terrainDem'
-
-// Real geographic waypoints tracing the River Thames across the 25 NM Heathrow radar disc
-const THAMES_LAT_LON: [number, number][] = [
-  [51.523, -0.712], // Maidenhead
-  [51.486, -0.608], // Windsor / Eton
-  [51.456, -0.548], // Wraysbury
-  [51.432, -0.514], // Staines-upon-Thames
-  [51.404, -0.495], // Laleham / Penton Hook
-  [51.388, -0.448], // Chertsey / Shepperton
-  [51.391, -0.391], // Walton / Sunbury
-  [51.403, -0.341], // Hampton Court
-  [51.412, -0.308], // Kingston upon Thames
-  [51.434, -0.324], // Teddington
-  [51.455, -0.306], // Richmond
-  [51.474, -0.312], // Isleworth / Syon
-  [51.487, -0.285], // Kew Gardens
-  [51.473, -0.251], // Chiswick loop
-  [51.489, -0.231], // Hammersmith
-  [51.467, -0.214], // Putney / Fulham
-  [51.466, -0.181], // Wandsworth / Chelsea Reach
-  [51.483, -0.147], // Battersea
-  [51.487, -0.125], // Vauxhall
-  [51.501, -0.124], // Westminster
-  [51.508, -0.104], // Blackfriars / South Bank
-  [51.506, -0.075], // Tower Bridge / City
-  [51.505, -0.042], // Wapping / Rotherhithe
-  [51.488, -0.022], // Isle of Dogs / Canary Wharf South Loop
-  [51.485, -0.006], // Greenwich Reach
-  [51.504, 0.004],  // North Greenwich / O2 Peninsula
-  [51.498, 0.032],  // Thames Barrier / Silvertown
-  [51.497, 0.075],  // Woolwich
-  [51.511, 0.118],  // Barking Reach
-  [51.491, 0.178],  // Erith / Rainham
-]
-
-// Neighboring London TMA Airports within the 25 NM Heathrow disc
-const SECONDARY_AIRPORTS = [
-  { code: 'EGLC', name: 'LONDON CITY', lat: 51.5053, lon: 0.0553, headingDeg: 93, lenNm: 0.82 },
-  { code: 'EGKK', name: 'GATWICK', lat: 51.1481, lon: -0.1903, headingDeg: 258, lenNm: 1.79 },
-  { code: 'EGWU', name: 'NORTHOLT', lat: 51.553, lon: -0.4182, headingDeg: 251, lenNm: 0.91 },
-  { code: 'EGLF', name: 'FARNBOROUGH', lat: 51.2758, lon: -0.7763, headingDeg: 242, lenNm: 1.32 },
-  { code: 'EGKB', name: 'BIGGIN HILL', lat: 51.3308, lon: 0.0325, headingDeg: 208, lenNm: 0.98 },
-]
-
-// Heathrow's 4 Iconic Terminal Holding Stacks (VOR/DME fix + inbound course & turn side)
-const HEATHROW_HOLD_STACKS = [
-  { id: 'BNN', label: 'BNN • BOVINGDON', lat: 51.7261, lon: -0.5497, inboundDeg: 119 },
-  { id: 'LAM', label: 'LAM • LAMBOURNE', lat: 51.6461, lon: 0.1517, inboundDeg: 264 },
-  { id: 'BIG', label: 'BIG • BIGGIN', lat: 51.3309, lon: 0.0348, inboundDeg: 305 },
-  { id: 'OCK', label: 'OCK • OCKHAM', lat: 51.305, lon: -0.4472, inboundDeg: 36 },
-]
-
-const CONTOUR_LEVELS_M = [50, 100, 150, 200, 250]
 
 interface ReliefGeometryBundle {
   geometry: THREE.BufferGeometry
@@ -101,9 +46,29 @@ function updateBundleReliefY(bundle: ReliefGeometryBundle, reliefLevel: TerrainR
   }
 }
 
-export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLevel }) {
-  // Build all terrain, contour, river, reservoir, and holding stack geometries ONCE,
-  // caching per-vertex DEM elevation slopes so toggling relief updates Y in-place (<0.3ms, 0 allocations).
+function computeAdaptiveContourLevels(minM: number, maxM: number): number[] {
+  const base = Math.max(0, minM)
+  const span = Math.max(50, maxM - base)
+  const step = span > 1600 ? 250 : span > 700 ? 100 : 50
+  const start = Math.ceil((base + step * 0.5) / step) * step
+  const levels: number[] = []
+  for (let lvl = start; lvl < maxM && levels.length < 9; lvl += step) {
+    levels.push(lvl)
+  }
+  return levels
+}
+
+interface TerrainAndThamesProps {
+  airport: AirportProfile
+  mapData: AirportMapData
+  reliefLevel: TerrainReliefLevel
+}
+
+export function TerrainAndThames({ airport, mapData, reliefLevel }: TerrainAndThamesProps) {
+  const { dem, waterPolygons, riverLines, secondaryAirports } = mapData
+
+  // Build all terrain, contour, river, water, and holding stack geometries ONCE per airport/mapData,
+  // caching per-vertex DEM elevation slopes so toggling relief updates Y in-place (<0.3ms, 0 leaks).
   const staticScene = useMemo(() => {
     // 1. Polar DEM relief mesh (60 rings x 128 angular segments = 7,681 vertices)
     const radialRings = 60
@@ -115,24 +80,37 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
     const terrainColors: number[] = []
     const terrainIndices: number[] = []
 
+    const seaCol = new THREE.Color('#07243b')
     const lowCol = new THREE.Color('#07121c')
     const midCol = new THREE.Color('#0c1e30')
-    const highCol = new THREE.Color('#173954')
+    const highCol = new THREE.Color('#1a4261')
+    const alpineCol = new THREE.Color('#2c5f82')
     const tmpCol = new THREE.Color()
 
+    const baseElevM = Math.max(0, dem.minM)
+    const elevSpanM = Math.max(250, dem.maxM - baseElevM)
+    const hasCoastalSea = dem.minM <= 1.2 && airport.elevationFt < 450 && !airport.hasBundledLondonPack
+
     const pushTerrainVertex = (x: number, z: number) => {
-      const slope = getTerrainReliefSlopeAtXZ(x, z)
+      const slope = getTerrainReliefSlopeAtXZ(x, z, dem)
       terrainPos.push(x, TERRAIN_BASE_THICKNESS + slope * 4, z)
       terrainSlopes.push(slope)
 
       const eastNm = x / NM_TO_DIORAMA_M
       const northNm = -z / NM_TO_DIORAMA_M
-      const elevM = Math.max(0, sampleDemMetersAtNm(eastNm, northNm))
-      const t = Math.min(1, elevM / 250)
-      if (t < 0.45) {
-        tmpCol.copy(lowCol).lerp(midCol, t / 0.45)
+      const elevM = sampleDemMetersAtNm(eastNm, northNm, dem)
+
+      if (hasCoastalSea && elevM <= 0.45) {
+        tmpCol.copy(seaCol)
       } else {
-        tmpCol.copy(midCol).lerp(highCol, (t - 0.45) / 0.55)
+        const t = Math.max(0, Math.min(1, (elevM - baseElevM) / elevSpanM))
+        if (t < 0.4) {
+          tmpCol.copy(lowCol).lerp(midCol, t / 0.4)
+        } else if (t < 0.8) {
+          tmpCol.copy(midCol).lerp(highCol, (t - 0.4) / 0.4)
+        } else {
+          tmpCol.copy(highCol).lerp(alpineCol, (t - 0.8) / 0.2)
+        }
       }
       terrainColors.push(tmpCol.r, tmpCol.g, tmpCol.b)
     }
@@ -176,15 +154,16 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
       recomputeNormals: true,
     }
 
-    // 2. Real Marching-Squares 50m Topographic Contour Lines (computed ONCE)
-    const dem = getDemGridArray()
+    // 2. Adaptive Marching-Squares Topographic Contour Lines
+    const contourLevels = computeAdaptiveContourLevels(dem.minM, dem.maxM)
+    const { gridSize, halfSpanNm, meters: demArr } = dem
     const contourPos: number[] = []
     const contourSlopes: number[] = []
     const maxContourR = DIORAMA_RADIUS_M * 0.965
 
     const gridToXZ = (gx: number, gy: number): [number, number] => {
-      const eastNm = -DEM_HALF_SPAN_NM + (gx / (DEM_GRID_SIZE - 1)) * (DEM_HALF_SPAN_NM * 2)
-      const northNm = -DEM_HALF_SPAN_NM + (gy / (DEM_GRID_SIZE - 1)) * (DEM_HALF_SPAN_NM * 2)
+      const eastNm = -halfSpanNm + (gx / (gridSize - 1)) * (halfSpanNm * 2)
+      const northNm = -halfSpanNm + (gy / (gridSize - 1)) * (halfSpanNm * 2)
       return [eastNm * NM_TO_DIORAMA_M, -northNm * NM_TO_DIORAMA_M]
     }
 
@@ -194,13 +173,13 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
       return Math.max(0, Math.min(1, (level - v0) / denom))
     }
 
-    for (const level of CONTOUR_LEVELS_M) {
-      for (let iy = 0; iy < DEM_GRID_SIZE - 1; iy++) {
-        for (let ix = 0; ix < DEM_GRID_SIZE - 1; ix++) {
-          const v00 = dem[iy * DEM_GRID_SIZE + ix]
-          const v10 = dem[iy * DEM_GRID_SIZE + ix + 1]
-          const v11 = dem[(iy + 1) * DEM_GRID_SIZE + ix + 1]
-          const v01 = dem[(iy + 1) * DEM_GRID_SIZE + ix]
+    for (const level of contourLevels) {
+      for (let iy = 0; iy < gridSize - 1; iy++) {
+        for (let ix = 0; ix < gridSize - 1; ix++) {
+          const v00 = demArr[iy * gridSize + ix]
+          const v10 = demArr[iy * gridSize + ix + 1]
+          const v11 = demArr[(iy + 1) * gridSize + ix + 1]
+          const v01 = demArr[(iy + 1) * gridSize + ix]
 
           let mask = 0
           if (v00 >= level) mask |= 1
@@ -218,8 +197,8 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
             const [ax, az] = gridToXZ(pA[0], pA[1])
             const [bx, bz] = gridToXZ(pB[0], pB[1])
             if (Math.hypot(ax, az) > maxContourR || Math.hypot(bx, bz) > maxContourR) return
-            const sa = getTerrainReliefSlopeAtXZ(ax, az)
-            const sb = getTerrainReliefSlopeAtXZ(bx, bz)
+            const sa = getTerrainReliefSlopeAtXZ(ax, az, dem)
+            const sb = getTerrainReliefSlopeAtXZ(bx, bz, dem)
             contourPos.push(ax, TERRAIN_BASE_THICKNESS + 0.00028, az, bx, TERRAIN_BASE_THICKNESS + 0.00028, bz)
             contourSlopes.push(sa, sb)
           }
@@ -270,64 +249,73 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
       yBias: 0.00028,
     }
 
-    // 3. Illuminated Blue-Cyan Thames River + 21 Real OSM West London Reservoirs
-    const rawPts = THAMES_LAT_LON.map(([lat, lon]) => {
-      const [x, z] = latLonToDioramaXZ(lat, lon)
-      return new THREE.Vector3(x, 0, z)
-    }).filter((pt) => Math.hypot(pt.x, pt.z) <= DIORAMA_RADIUS_M * 0.97)
-
-    const curve = new THREE.CatmullRomCurve3(rawPts, false, 'centripetal', 0.5)
-    const sampled = curve.getPoints(160)
-
+    // 3. River Polylines (e.g. River Thames for London) & Water Polygons (Reservoirs / Lakes)
     const ribbonVerts: number[] = []
     const ribbonSlopes: number[] = []
     const ribbonIdx: number[] = []
     const lineVerts: number[] = []
     const lineSlopes: number[] = []
 
-    for (let i = 0; i < sampled.length; i++) {
-      const p = sampled[i]
-      const prev = sampled[Math.max(0, i - 1)]
-      const next = sampled[Math.min(sampled.length - 1, i + 1)]
-      const tangentX = next.x - prev.x
-      const tangentZ = next.z - prev.z
-      const len = Math.hypot(tangentX, tangentZ) || 1
-      const nx = -tangentZ / len
-      const nz = tangentX / len
+    for (const river of riverLines) {
+      const rawPts = river
+        .map(([lat, lon]) => {
+          const [x, z] = latLonToDioramaXZ(lat, lon, airport)
+          return new THREE.Vector3(x, 0, z)
+        })
+        .filter((pt) => Math.hypot(pt.x, pt.z) <= DIORAMA_RADIUS_M * 0.97)
 
-      const t = i / (sampled.length - 1)
-      const halfWidth = 0.00072 + t * 0.00165
-      const slope = getTerrainReliefSlopeAtXZ(p.x, p.z)
+      if (rawPts.length < 2) continue
+      const curve = new THREE.CatmullRomCurve3(rawPts, false, 'centripetal', 0.5)
+      const sampled = curve.getPoints(160)
+      const vertBase = ribbonVerts.length / 3
 
-      ribbonVerts.push(p.x - nx * halfWidth, TERRAIN_BASE_THICKNESS + 0.00055, p.z - nz * halfWidth)
-      ribbonVerts.push(p.x + nx * halfWidth, TERRAIN_BASE_THICKNESS + 0.00055, p.z + nz * halfWidth)
-      ribbonSlopes.push(slope, slope)
+      for (let i = 0; i < sampled.length; i++) {
+        const p = sampled[i]
+        const prev = sampled[Math.max(0, i - 1)]
+        const next = sampled[Math.min(sampled.length - 1, i + 1)]
+        const tangentX = next.x - prev.x
+        const tangentZ = next.z - prev.z
+        const len = Math.hypot(tangentX, tangentZ) || 1
+        const nx = -tangentZ / len
+        const nz = tangentX / len
 
-      lineVerts.push(p.x, TERRAIN_BASE_THICKNESS + 0.00073, p.z)
-      lineSlopes.push(slope)
+        const t = i / (sampled.length - 1)
+        const halfWidth = 0.00072 + t * 0.00165
+        const slope = getTerrainReliefSlopeAtXZ(p.x, p.z, dem)
 
-      if (i < sampled.length - 1) {
-        const base = i * 2
-        ribbonIdx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2)
+        ribbonVerts.push(p.x - nx * halfWidth, TERRAIN_BASE_THICKNESS + 0.00055, p.z - nz * halfWidth)
+        ribbonVerts.push(p.x + nx * halfWidth, TERRAIN_BASE_THICKNESS + 0.00055, p.z + nz * halfWidth)
+        ribbonSlopes.push(slope, slope)
+
+        if (i < sampled.length - 1) {
+          const base = vertBase + i * 2
+          ribbonIdx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2)
+
+          const nextP = sampled[i + 1]
+          const nextSlope = getTerrainReliefSlopeAtXZ(nextP.x, nextP.z, dem)
+          lineVerts.push(
+            p.x, TERRAIN_BASE_THICKNESS + 0.00073, p.z,
+            nextP.x, TERRAIN_BASE_THICKNESS + 0.00073, nextP.z
+          )
+          lineSlopes.push(slope, nextSlope)
+        }
       }
     }
 
     const rGeom = new THREE.BufferGeometry()
     rGeom.setAttribute('position', new THREE.Float32BufferAttribute(ribbonVerts, 3))
     rGeom.setIndex(ribbonIdx)
-    rGeom.computeVertexNormals()
-    const thamesRibbonBundle: ReliefGeometryBundle = {
+    if (ribbonVerts.length > 0) rGeom.computeVertexNormals()
+    const riverRibbonBundle: ReliefGeometryBundle = {
       geometry: rGeom,
       slopes: new Float32Array(ribbonSlopes),
       yBias: 0.00055,
-      recomputeNormals: true,
+      recomputeNormals: ribbonVerts.length > 0,
     }
 
     const cGeom = new THREE.BufferGeometry()
     cGeom.setAttribute('position', new THREE.Float32BufferAttribute(lineVerts, 3))
-    const thamesLineMat = new THREE.LineBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.92 })
-    const thamesCenterLine = new THREE.Line(cGeom, thamesLineMat)
-    const thamesLineBundle: ReliefGeometryBundle = {
+    const riverLineBundle: ReliefGeometryBundle = {
       geometry: cGeom,
       slopes: new Float32Array(lineSlopes),
       yBias: 0.00073,
@@ -338,11 +326,14 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
     const resOutlines: number[] = []
     const resOutlineSlopes: number[] = []
 
-    for (const res of OSM_RESERVOIRS) {
+    for (const res of waterPolygons) {
       const vec2s = res.pts.map(
         ([eastNm, northNm]) => new THREE.Vector2(eastNm * NM_TO_DIORAMA_M, -northNm * NM_TO_DIORAMA_M)
       )
       if (vec2s.length < 3) continue
+      const first = vec2s[0]
+      if (Math.hypot(first.x, first.y) > DIORAMA_RADIUS_M * 0.97) continue
+
       const tris = THREE.ShapeUtils.triangulateShape(vec2s, [])
       for (const [i0, i1, i2] of tris) {
         const p0 = vec2s[i0]
@@ -354,9 +345,9 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
           p1.x, TERRAIN_BASE_THICKNESS + 0.0005, p1.y
         )
         resSlopes.push(
-          getTerrainReliefSlopeAtXZ(p0.x, p0.y),
-          getTerrainReliefSlopeAtXZ(p2.x, p2.y),
-          getTerrainReliefSlopeAtXZ(p1.x, p1.y)
+          getTerrainReliefSlopeAtXZ(p0.x, p0.y, dem),
+          getTerrainReliefSlopeAtXZ(p2.x, p2.y, dem),
+          getTerrainReliefSlopeAtXZ(p1.x, p1.y, dem)
         )
       }
       for (let i = 0; i < vec2s.length; i++) {
@@ -367,15 +358,15 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
           b.x, TERRAIN_BASE_THICKNESS + 0.0006, b.y
         )
         resOutlineSlopes.push(
-          getTerrainReliefSlopeAtXZ(a.x, a.y),
-          getTerrainReliefSlopeAtXZ(b.x, b.y)
+          getTerrainReliefSlopeAtXZ(a.x, a.y, dem),
+          getTerrainReliefSlopeAtXZ(b.x, b.y, dem)
         )
       }
     }
 
     const resMGeom = new THREE.BufferGeometry()
     resMGeom.setAttribute('position', new THREE.Float32BufferAttribute(resPositions, 3))
-    resMGeom.computeVertexNormals()
+    if (resPositions.length > 0) resMGeom.computeVertexNormals()
     const resMeshBundle: ReliefGeometryBundle = {
       geometry: resMGeom,
       slopes: new Float32Array(resSlopes),
@@ -390,7 +381,7 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
       yBias: 0.0006,
     }
 
-    // 4. Heathrow's 4 Holding Stack Racetrack Fixes (BNN, LAM, BIG, OCK)
+    // 4. Optional Holding Stack Racetrack Fixes (e.g. EGLL BNN/LAM/BIG/OCK)
     const holdPos: number[] = []
     const holdSlopes: number[] = []
     const legLen = 2.6 * NM_TO_DIORAMA_M
@@ -401,10 +392,10 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
       holdSlopes.push(slope, slope)
     }
 
-    for (const h of HEATHROW_HOLD_STACKS) {
-      const [fx, fz] = latLonToDioramaXZ(h.lat, h.lon)
+    for (const h of airport.holds ?? []) {
+      const [fx, fz] = latLonToDioramaXZ(h.lat, h.lon, airport)
       if (Math.hypot(fx, fz) > DIORAMA_RADIUS_M * 0.96) continue
-      const slope = getTerrainReliefSlopeAtXZ(fx, fz)
+      const slope = getTerrainReliefSlopeAtXZ(fx, fz, dem)
 
       const rad = (h.inboundDeg * Math.PI) / 180
       const ux = Math.sin(rad)
@@ -456,22 +447,24 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
       bundles: [
         terrainBundle,
         contourBundle,
-        thamesRibbonBundle,
-        thamesLineBundle,
+        riverRibbonBundle,
+        riverLineBundle,
         resMeshBundle,
         resOutlineBundle,
         holdBundle,
       ],
       terrainGeometry: terrainGeom,
       contourLinesGeom: contourGeom,
-      thamesRibbonGeom: rGeom,
-      thamesCenterLine,
-      thamesLineMat,
+      riverRibbonGeom: rGeom,
+      riverCenterGeom: cGeom,
       reservoirsMeshGeom: resMGeom,
       reservoirsOutlineGeom: resOGeom,
       holdRacetracksGeom: holdGeom,
+      hasRivers: ribbonVerts.length > 0,
+      hasWater: resPositions.length > 0,
+      hasHolds: holdPos.length > 0,
     }
-  }, [])
+  }, [airport, dem, riverLines, waterPolygons])
 
   // Update all precomputed Y coordinates in-place whenever reliefLevel changes
   useEffect(() => {
@@ -480,26 +473,21 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
     }
   }, [reliefLevel, staticScene])
 
-  // Dispose all geometries & manually created materials on unmount
+  // Dispose all geometries on airport switch or unmount
   useEffect(() => {
     return () => {
       for (const bundle of staticScene.bundles) {
         bundle.geometry.dispose()
       }
-      staticScene.thamesLineMat.dispose()
     }
   }, [staticScene])
 
-  // EGLL Parallel Runways: 09L/27R & 09R/27L
-  const rwyY = getTerrainHeightAtXZ(0, 0, reliefLevel) + 0.00075
-  const rwy27RZ = -0.45 * NM_TO_DIORAMA_M
-  const rwy27LZ = 0.31 * NM_TO_DIORAMA_M
-  const rwy27RLen = 2.11 * NM_TO_DIORAMA_M
-  const rwy27LLen = 1.98 * NM_TO_DIORAMA_M
+  const centerY = getTerrainHeightAtXZ(0, 0, reliefLevel, dem) + 0.00075
+  const centerLabel = airport.iata ? `${airport.icao} • ${airport.iata}` : airport.icao
 
   return (
     <group>
-      {/* Real Greater London DEM Topographic Relief Mesh (opaque for Quest 3 early-Z performance) */}
+      {/* Real DEM Topographic Relief Mesh (opaque for Quest 3 early-Z performance) */}
       <mesh geometry={staticScene.terrainGeometry}>
         <meshStandardMaterial
           vertexColors
@@ -510,69 +498,83 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
         />
       </mesh>
 
-      {/* 50m Marching-Squares Topographic Elevation Contour Lines */}
+      {/* Adaptive Marching-Squares Topographic Elevation Contour Lines */}
       <lineSegments geometry={staticScene.contourLinesGeom}>
         <lineBasicMaterial color="#0ea5e9" transparent opacity={0.22} depthWrite={false} />
       </lineSegments>
 
-      {/* 21 Real OSM West London & Thames Valley Reservoirs */}
-      <mesh geometry={staticScene.reservoirsMeshGeom}>
-        <meshBasicMaterial
-          color="#0284c7"
-          transparent
-          opacity={0.54}
-          side={THREE.DoubleSide}
-          depthWrite={false}
-        />
-      </mesh>
-      <lineSegments geometry={staticScene.reservoirsOutlineGeom}>
-        <lineBasicMaterial color="#38bdf8" transparent opacity={0.75} depthWrite={false} />
-      </lineSegments>
+      {/* OSM Water Bodies / Reservoirs */}
+      {staticScene.hasWater && (
+        <>
+          <mesh geometry={staticScene.reservoirsMeshGeom}>
+            <meshBasicMaterial
+              color="#0284c7"
+              transparent
+              opacity={0.54}
+              side={THREE.DoubleSide}
+              depthWrite={false}
+            />
+          </mesh>
+          <lineSegments geometry={staticScene.reservoirsOutlineGeom}>
+            <lineBasicMaterial color="#38bdf8" transparent opacity={0.75} depthWrite={false} />
+          </lineSegments>
+        </>
+      )}
 
-      {/* Illuminated Blue-Cyan Thames River Contour (#0ea5e9) */}
-      <mesh geometry={staticScene.thamesRibbonGeom}>
-        <meshBasicMaterial
-          color="#0ea5e9"
-          transparent
-          opacity={0.68}
-          side={THREE.DoubleSide}
-          depthWrite={false}
-        />
-      </mesh>
-      <primitive object={staticScene.thamesCenterLine} />
+      {/* Illuminated Blue-Cyan River Contours (e.g. River Thames for EGLL) */}
+      {staticScene.hasRivers && (
+        <>
+          <mesh geometry={staticScene.riverRibbonGeom}>
+            <meshBasicMaterial
+              color="#0ea5e9"
+              transparent
+              opacity={0.68}
+              side={THREE.DoubleSide}
+              depthWrite={false}
+            />
+          </mesh>
+          <lineSegments geometry={staticScene.riverCenterGeom}>
+            <lineBasicMaterial color="#38bdf8" transparent opacity={0.92} depthWrite={false} />
+          </lineSegments>
+        </>
+      )}
 
-      {/* Heathrow 4 Holding Stack Racetrack Fixes (BNN, LAM, BIG, OCK) */}
-      <lineSegments geometry={staticScene.holdRacetracksGeom}>
-        <lineBasicMaterial color="#38bdf8" transparent opacity={0.34} depthWrite={false} />
-      </lineSegments>
-      {HEATHROW_HOLD_STACKS.map((h) => {
-        const [fx, fz] = latLonToDioramaXZ(h.lat, h.lon)
-        if (Math.hypot(fx, fz) > DIORAMA_RADIUS_M * 0.96) return null
-        const y = getTerrainHeightAtXZ(fx, fz, reliefLevel) + 0.0011
-        return (
-          <Text
-            key={h.id}
-            sdfGlyphSize={128}
-            position={[fx, y, fz - 0.004]}
-            rotation={[-Math.PI / 2, 0, 0]}
-            fontSize={0.0033}
-            outlineWidth={0.00022}
-            outlineColor="#020810"
-            color="#7dd3fc"
-            fillOpacity={0.76}
-            anchorX="center"
-            anchorY="middle"
-          >
-            {`HOLD ${h.id}`}
-          </Text>
-        )
-      })}
+      {/* Terminal Holding Stack Racetrack Fixes */}
+      {staticScene.hasHolds && (
+        <>
+          <lineSegments geometry={staticScene.holdRacetracksGeom}>
+            <lineBasicMaterial color="#38bdf8" transparent opacity={0.34} depthWrite={false} />
+          </lineSegments>
+          {(airport.holds ?? []).map((h) => {
+            const [fx, fz] = latLonToDioramaXZ(h.lat, h.lon, airport)
+            if (Math.hypot(fx, fz) > DIORAMA_RADIUS_M * 0.96) return null
+            const y = getTerrainHeightAtXZ(fx, fz, reliefLevel, dem) + 0.0011
+            return (
+              <Text
+                key={h.id}
+                sdfGlyphSize={128}
+                position={[fx, y, fz - 0.004]}
+                rotation={[-Math.PI / 2, 0, 0]}
+                fontSize={0.0033}
+                outlineWidth={0.00022}
+                outlineColor="#020810"
+                color="#7dd3fc"
+                fillOpacity={0.76}
+                anchorX="center"
+                anchorY="middle"
+              >
+                {`HOLD ${h.id}`}
+              </Text>
+            )
+          })}
+        </>
+      )}
 
-      {/* Neighboring London TMA Airports (EGLC, EGKK, EGWU, EGLF, EGKB) */}
-      {SECONDARY_AIRPORTS.map((apt) => {
-        const [ax, az] = latLonToDioramaXZ(apt.lat, apt.lon)
+      {/* Nearby Secondary Airports within 25 NM */}
+      {secondaryAirports.map((apt) => {
+        const [ax, az] = latLonToDioramaXZ(apt.lat, apt.lon, airport)
         if (Math.hypot(ax, az) > DIORAMA_RADIUS_M * 0.96) return null
-        const ay = getTerrainHeightAtXZ(ax, az, reliefLevel) + 0.0008
+        const ay = getTerrainHeightAtXZ(ax, az, reliefLevel, dem) + 0.0008
         const rwyYaw = -((apt.headingDeg - 90) * Math.PI) / 180
         return (
           <group key={apt.code} position={[ax, ay, az]}>
@@ -598,26 +600,27 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
         )
       })}
 
-      {/* Heathrow Primary Runways 09L/27R & 09R/27L */}
-      <mesh
-        rotation={[-Math.PI / 2, 0, 0]}
-        position={[-0.25 * NM_TO_DIORAMA_M, rwyY, rwy27RZ]}
-      >
-        <planeGeometry args={[rwy27RLen, 0.0015]} />
-        <meshBasicMaterial color="#bae6fd" transparent opacity={0.92} />
-      </mesh>
-      <mesh
-        rotation={[-Math.PI / 2, 0, 0]}
-        position={[-0.23 * NM_TO_DIORAMA_M, rwyY, rwy27LZ]}
-      >
-        <planeGeometry args={[rwy27LLen, 0.0015]} />
-        <meshBasicMaterial color="#bae6fd" transparent opacity={0.92} />
-      </mesh>
+      {/* Active Airport Primary Runways */}
+      {airport.runways.map((rwy) => {
+        const [rx, rz] = latLonToDioramaXZ(rwy.centerLat, rwy.centerLon, airport)
+        const ry = getTerrainHeightAtXZ(rx, rz, reliefLevel, dem) + 0.00075
+        const rwyYaw = -((rwy.headingDeg - 90) * Math.PI) / 180
+        return (
+          <mesh
+            key={rwy.id}
+            rotation={[-Math.PI / 2, 0, rwyYaw]}
+            position={[rx, ry, rz]}
+          >
+            <planeGeometry args={[rwy.lengthNm * NM_TO_DIORAMA_M, 0.0014]} />
+            <meshBasicMaterial color="#bae6fd" transparent opacity={0.92} />
+          </mesh>
+        )
+      })}
 
-      {/* EGLL Center Airport Label */}
+      {/* Center Airport Label */}
       <Text
         sdfGlyphSize={128}
-        position={[-0.25 * NM_TO_DIORAMA_M, rwyY + 0.0008, 0]}
+        position={[0, centerY + 0.0008, 0.0055]}
         rotation={[-Math.PI / 2, 0, 0]}
         fontSize={0.004}
         outlineWidth={0.00024}
@@ -627,7 +630,7 @@ export function TerrainAndThames({ reliefLevel }: { reliefLevel: TerrainReliefLe
         anchorX="center"
         anchorY="middle"
       >
-        EGLL • LHR
+        {centerLabel}
       </Text>
     </group>
   )

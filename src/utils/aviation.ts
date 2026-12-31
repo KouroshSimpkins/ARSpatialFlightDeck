@@ -1,8 +1,15 @@
+import type { GeoOrigin } from '../types/airport'
 import type { AircraftCategory, AircraftRecord, TrafficFilterMode } from '../types/flight'
 
-// Center: London Heathrow (EGLL)
+// Default center: London Heathrow (EGLL)
 export const EGLL_LAT = 51.47
 export const EGLL_LON = -0.4543
+export const EGLL_ELEV_FT = 83
+export const DEFAULT_GEO_ORIGIN: GeoOrigin = {
+  lat: EGLL_LAT,
+  lon: EGLL_LON,
+  elevationFt: EGLL_ELEV_FT,
+}
 export const RADAR_RANGE_NM = 25
 
 // Diorama physical dimensions: 0.40m diameter (0.20m radius)
@@ -14,29 +21,42 @@ export const NM_TO_DIORAMA_M = DIORAMA_RADIUS_M / RADAR_RANGE_NM // 0.008 m per 
 export const DEFAULT_DIORAMA_POS: [number, number, number] = [0, 0.9, -0.48]
 
 const DEG_TO_RAD = Math.PI / 180
-const COS_EGLL_LAT = Math.cos(EGLL_LAT * DEG_TO_RAD) // ~0.622925
 
-export function latLonToNm(lat: number, lon: number): {
+export function latLonToNm(
+  lat: number,
+  lon: number,
+  origin: GeoOrigin = DEFAULT_GEO_ORIGIN
+): {
   eastNm: number
   northNm: number
   distNm: number
   bearingDeg: number
 } {
-  const northNm = (lat - EGLL_LAT) * 60.0
-  const eastNm = (lon - EGLL_LON) * 60.0 * COS_EGLL_LAT
+  const cosLat = Math.max(0.05, Math.cos(origin.lat * DEG_TO_RAD))
+  const northNm = (lat - origin.lat) * 60.0
+  const eastNm = (lon - origin.lon) * 60.0 * cosLat
   const distNm = Math.hypot(eastNm, northNm)
   const bearingDeg = ((Math.atan2(eastNm, northNm) * 180) / Math.PI + 360) % 360
   return { eastNm, northNm, distNm, bearingDeg }
 }
 
-export function nmToLatLon(eastNm: number, northNm: number): { lat: number; lon: number } {
-  const lat = EGLL_LAT + northNm / 60.0
-  const lon = EGLL_LON + eastNm / (60.0 * COS_EGLL_LAT)
+export function nmToLatLon(
+  eastNm: number,
+  northNm: number,
+  origin: GeoOrigin = DEFAULT_GEO_ORIGIN
+): { lat: number; lon: number } {
+  const cosLat = Math.max(0.05, Math.cos(origin.lat * DEG_TO_RAD))
+  const lat = origin.lat + northNm / 60.0
+  const lon = origin.lon + eastNm / (60.0 * cosLat)
   return { lat, lon }
 }
 
-export function latLonToDioramaXZ(lat: number, lon: number): [number, number] {
-  const { eastNm, northNm } = latLonToNm(lat, lon)
+export function latLonToDioramaXZ(
+  lat: number,
+  lon: number,
+  origin: GeoOrigin = DEFAULT_GEO_ORIGIN
+): [number, number] {
+  const { eastNm, northNm } = latLonToNm(lat, lon, origin)
   return [eastNm * NM_TO_DIORAMA_M, -northNm * NM_TO_DIORAMA_M]
 }
 
@@ -74,20 +94,37 @@ export function buildingMetersToDioramaHeight(heightMeters: number): number {
 /**
  * Evaluates whether an aircraft matches the active HUD / FlightBoard traffic filter.
  */
-export function matchesTrafficFilter(ac: AircraftRecord, mode: TrafficFilterMode): boolean {
+export function isHiddenGroundAircraft(ac: AircraftRecord): boolean {
+  // Hide parked & slow-taxiing ground transponders while letting high-speed landing rollouts (>45 kts) finish
+  return ac.onGround && ac.groundSpeedKts < 45
+}
+
+export function matchesTrafficFilter(
+  ac: AircraftRecord,
+  mode: TrafficFilterMode,
+  origin: GeoOrigin = DEFAULT_GEO_ORIGIN,
+  isAlignedApproach?: (ac: AircraftRecord) => boolean,
+  showGroundTraffic = true
+): boolean {
+  if (!showGroundTraffic && isHiddenGroundAircraft(ac)) return false
   if (mode === 'all') return true
   if (mode === 'terminal') {
-    return !ac.onGround && ac.altFt <= 15000
+    return !ac.onGround && ac.altFt - origin.elevationFt <= 15000
   }
   if (mode === 'ils') {
-    if (ac.onGround || ac.altFt > 6500 || ac.verticalRateFpm > -80) return false
-    const { eastNm, northNm } = latLonToNm(ac.lat, ac.lon)
+    if (isAlignedApproach) return isAlignedApproach(ac)
+    if (ac.onGround || ac.altFt - origin.elevationFt > 6500 || ac.verticalRateFpm > -80) return false
+    const { eastNm, northNm } = latLonToNm(ac.lat, ac.lon, origin)
     const onWestApproach = eastNm > 0.2 && Math.abs(northNm) < 2.4 && ac.headingDeg > 245 && ac.headingDeg < 295
     const onEastApproach = eastNm < -0.2 && Math.abs(northNm) < 2.4 && ac.headingDeg > 65 && ac.headingDeg < 115
     return onWestApproach || onEastApproach
   }
   if (mode === 'heavies') {
-    return ac.category === 'super_quad' || ac.category === 'widebody_twin'
+    return (
+      ac.category === 'super_quad' ||
+      ac.category === 'heavy_747' ||
+      ac.category === 'widebody_twin'
+    )
   }
   return true
 }
@@ -120,7 +157,8 @@ export function deadReckonPosition(
   gsKts: number,
   headingDeg: number,
   vertRateFpm: number,
-  dtSeconds: number
+  dtSeconds: number,
+  origin: GeoOrigin = DEFAULT_GEO_ORIGIN
 ): { lat: number; lon: number; altFt: number } {
   const clampedDt = Math.max(0, Math.min(dtSeconds, 65.0))
   if (clampedDt === 0 || gsKts <= 1) {
@@ -130,32 +168,56 @@ export function deadReckonPosition(
   const rad = headingDeg * DEG_TO_RAD
   const dNorthNm = Math.cos(rad) * distNm
   const dEastNm = Math.sin(rad) * distNm
+  const cosLat = Math.max(0.05, Math.cos(lat * DEG_TO_RAD))
 
   const nextLat = lat + dNorthNm / 60.0
-  const nextLon = lon + dEastNm / (60.0 * COS_EGLL_LAT)
-  const nextAlt = onGround ? 83 : Math.max(83, altFt + (vertRateFpm / 60) * clampedDt)
+  const nextLon = lon + dEastNm / (60.0 * cosLat)
+  const minAlt = origin.elevationFt
+  const nextAlt = onGround ? minAlt : Math.max(minAlt, altFt + (vertRateFpm / 60) * clampedDt)
   return { lat: nextLat, lon: nextLon, altFt: nextAlt }
 }
 
-const SUPER_QUAD_SET = new Set(['A388', 'B744', 'B748', 'A380', 'B741', 'B742', 'B743', 'B74S', 'A343', 'A346'])
+const SUPER_QUAD_SET = new Set(['A388', 'A380'])
+const HEAVY_747_SET = new Set(['B744', 'B748', 'B741', 'B742', 'B743', 'B74S'])
 const WIDEBODY_TWIN_SET = new Set([
-  'B788', 'B789', 'B78X', 'A359', 'A35K', 'B772', 'B77W', 'B77L', 'B773', 'A332', 'A333', 'A338', 'A339', 'B763', 'B764',
+  'B788', 'B789', 'B78X', 'A359', 'A35K', 'B772', 'B77W', 'B77L', 'B773', 'A332', 'A333', 'A338', 'A339', 'A343', 'A346', 'B763', 'B764',
 ])
 const NARROWBODY_JET_SET = new Set([
   'A320', 'A321', 'A20N', 'A21N', 'A319', 'A19N', 'A318', 'B737', 'B738', 'B739', 'B38M', 'B39M', 'BCS1', 'BCS3', 'B752',
 ])
 const REGIONAL_JET_SET = new Set(['E190', 'E195', 'CRJ2', 'CRJ7', 'CRJ9', 'CRJX', 'E170', 'E175', 'E290', 'E295'])
 const TURBOPROP_SET = new Set(['DH8D', 'AT72', 'AT45', 'AT75', 'AT76', 'DH8A', 'DH8B', 'DH8C', 'SF34'])
+const HELICOPTER_SET = new Set([
+  'EC20', 'EC25', 'EC30', 'EC35', 'EC45', 'EC55', 'EC75',
+  'H125', 'H130', 'H135', 'H145', 'H155', 'H160', 'H175', 'H215', 'H225',
+  'AS32', 'AS50', 'AS55', 'AS65', 'BK17', 'BO10', 'GAZL',
+  'A109', 'A119', 'A139', 'A149', 'A169', 'A189', 'AW09', 'EH10', 'LYNX',
+  'S61', 'S70', 'S76', 'S92', 'UH60', 'CH47', 'NH90',
+  'B06', 'B206', 'B212', 'B222', 'B407', 'B412', 'B429', 'B430', 'B505',
+  'R22', 'R44', 'R66', 'G2CA', 'MD52', 'MD60', 'MD90', 'EXPL', 'H500', 'HU50',
+])
 
-export function matchAircraftCategory(icaoType?: string, desc?: string, registration?: string): {
+export function matchAircraftCategory(
+  icaoType?: string,
+  desc?: string,
+  registration?: string,
+  emitterCategory?: string
+): {
   category: AircraftCategory
   categoryLabel: string
   normalizedType: string
 } {
   const code = (icaoType ?? '').trim().toUpperCase()
+  const emitCat = (emitterCategory ?? '').trim().toUpperCase()
 
+  if (emitCat === 'A7' || HELICOPTER_SET.has(code)) {
+    return { category: 'helicopter', categoryLabel: 'Helicopter / Rotorcraft', normalizedType: code || 'HELI' }
+  }
   if (SUPER_QUAD_SET.has(code)) {
-    return { category: 'super_quad', categoryLabel: 'Super / Heavy Quad', normalizedType: code }
+    return { category: 'super_quad', categoryLabel: 'Super Heavy (A380)', normalizedType: code }
+  }
+  if (HEAVY_747_SET.has(code)) {
+    return { category: 'heavy_747', categoryLabel: 'Heavy Quad (747)', normalizedType: code }
   }
   if (WIDEBODY_TWIN_SET.has(code)) {
     return { category: 'widebody_twin', categoryLabel: 'Widebody Twin', normalizedType: code }
@@ -173,8 +235,30 @@ export function matchAircraftCategory(icaoType?: string, desc?: string, registra
   const upperDesc = (desc ?? '').toUpperCase()
   const upperReg = (registration ?? '').toUpperCase()
 
-  if (upperDesc.includes('A380') || upperDesc.includes('747') || upperReg.startsWith('G-XLE')) {
-    return { category: 'super_quad', categoryLabel: 'Super / Heavy Quad', normalizedType: code || 'A388' }
+  if (
+    upperDesc.includes('HELI') ||
+    upperDesc.includes('ROTOR') ||
+    upperDesc.includes('SIKORSKY') ||
+    upperDesc.includes('AGUSTA') ||
+    upperDesc.includes('LEONARDO AW') ||
+    upperDesc.includes('EUROCOPTER') ||
+    upperDesc.includes('ROBINSON R') ||
+    upperDesc.includes('BELL 2') ||
+    upperDesc.includes('BELL 4') ||
+    upperDesc.includes('BELL 5') ||
+    upperDesc.includes('AW139') ||
+    upperDesc.includes('AW109') ||
+    upperDesc.includes('EC135') ||
+    upperDesc.includes('EC145')
+  ) {
+    return { category: 'helicopter', categoryLabel: 'Helicopter / Rotorcraft', normalizedType: code || 'HELI' }
+  }
+
+  if (upperDesc.includes('747')) {
+    return { category: 'heavy_747', categoryLabel: 'Heavy Quad (747)', normalizedType: code || 'B748' }
+  }
+  if (upperDesc.includes('A380') || upperReg.startsWith('G-XLE')) {
+    return { category: 'super_quad', categoryLabel: 'Super Heavy (A380)', normalizedType: code || 'A388' }
   }
   if (
     upperDesc.includes('787') ||
@@ -256,6 +340,22 @@ const ICAO_TYPE_NAMES: Record<string, string> = {
   GLF6: 'Gulfstream G650',
   GLEX: 'Bombardier Global Express',
   CL60: 'Bombardier Challenger 650',
+  A109: 'Leonardo AW109',
+  A139: 'Leonardo AW139',
+  A169: 'Leonardo AW169',
+  EC35: 'Airbus H135 / EC135',
+  EC45: 'Airbus H145 / EC145',
+  H135: 'Airbus H135',
+  H145: 'Airbus H145',
+  H160: 'Airbus H160',
+  S76: 'Sikorsky S-76',
+  S92: 'Sikorsky S-92',
+  AS50: 'Airbus H125 / AS350',
+  AS55: 'Airbus AS355 Twin Squirrel',
+  B06: 'Bell 206 JetRanger',
+  B429: 'Bell 429 GlobalRanger',
+  R44: 'Robinson R44',
+  R66: 'Robinson R66',
 }
 
 export function resolveTypeFullName(icaoType: string, rawDesc?: string): string {

@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRe
 import { useFrame } from '@react-three/fiber'
 import { Text } from '@react-three/drei'
 import * as THREE from 'three'
+import type { AirportProfile, DemGridData, RunwayApproach } from '../types/airport'
 import type {
   AircraftCategory,
   AircraftColorMode,
@@ -9,6 +10,7 @@ import type {
   TerrainReliefLevel,
   TrafficFilterMode,
 } from '../types/flight'
+import { resolveAirlineLivery } from '../data/liveries'
 import {
   DIORAMA_RADIUS_M,
   NM_TO_DIORAMA_M,
@@ -17,8 +19,10 @@ import {
   latLonToDioramaXZ,
   matchesTrafficFilter,
 } from '../utils/aviation'
+import { matchApproachRunway } from '../utils/runwayMath'
 import { altitudeToDioramaY, getTerrainHeightAtXZ } from '../utils/terrainDem'
 import { getSharedAircraftGeometryMap } from '../utils/aircraftGeometries'
+import { createLiveryMaterial, type PatchedLiveryMaterial } from '../utils/liveryMaterial'
 
 export interface AircraftWorldTarget {
   record: AircraftRecord
@@ -27,11 +31,15 @@ export interface AircraftWorldTarget {
 }
 
 interface AircraftAirspaceProps {
+  airport: AirportProfile
+  approaches: RunwayApproach[]
+  dem: DemGridData
   aircraft: AircraftRecord[]
   selectedHex: string | null
   trafficFilter: TrafficFilterMode
   reliefLevel: TerrainReliefLevel
   showTrailsAndDrops: boolean
+  showGroundTraffic: boolean
   colorMode: AircraftColorMode
   onSelectAircraft: (record: AircraftRecord) => void
   worldTargetsRef: MutableRefObject<Map<string, AircraftWorldTarget>>
@@ -39,10 +47,12 @@ interface AircraftAirspaceProps {
 
 const CATEGORIES: AircraftCategory[] = [
   'super_quad',
+  'heavy_747',
   'widebody_twin',
   'narrowbody_jet',
   'regional_jet',
   'turboprop',
+  'helicopter',
   'standard_delta',
 ]
 
@@ -56,6 +66,7 @@ const PREDICT_VECTOR_DASHES = 10
 // Three staggered vertical tag stem tiers so nearby queued ILS approach tags never collide
 const STEM_TIER_HEIGHTS = [0.0122, 0.0205, 0.0288]
 
+const COLOR_NONE = new THREE.Color(0, 0, 0)
 const COLOR_SELECTED = new THREE.Color('#fbbf24')
 const COLOR_HOVERED = new THREE.Color('#ffffff')
 const COLOR_EMERGENCY = new THREE.Color('#ef4444')
@@ -83,6 +94,15 @@ const TAG_MAT_BAR_DEFAULT = new THREE.MeshBasicMaterial({ color: '#00f0ff', tran
 const TAG_MAT_BAR_HOVERED = new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.95, depthWrite: false })
 const TAG_MAT_BAR_SELECTED = new THREE.MeshBasicMaterial({ color: '#fbbf24', transparent: true, opacity: 0.96, depthWrite: false })
 const TAG_MAT_BAR_EMERGENCY = new THREE.MeshBasicMaterial({ color: '#ef4444', transparent: true, opacity: 0.98, depthWrite: false })
+
+interface CategoryInstancedBundle {
+  geometry: THREE.BufferGeometry
+  patched: PatchedLiveryMaterial
+  bodyAttr: THREE.InstancedBufferAttribute
+  bellyAttr: THREE.InstancedBufferAttribute
+  tailAttr: THREE.InstancedBufferAttribute
+  accentAttr: THREE.InstancedBufferAttribute
+}
 
 interface AircraftTagProps {
   ac: AircraftRecord
@@ -135,9 +155,7 @@ const AircraftTag = memo(function AircraftTag({
         : TAG_MAT_BAR_DEFAULT
 
   return (
-    <group
-      ref={(el) => registerGroupRef(ac.hex, el)}
-    >
+    <group ref={(el) => registerGroupRef(ac.hex, el)}>
       {showLabelVisuals && (
         <>
           <mesh
@@ -174,7 +192,6 @@ const AircraftTag = memo(function AircraftTag({
         </>
       )}
 
-      {/* Ergonomic Native Pointer / Ray / Poke Hitbox */}
       <mesh
         geometry={UNIT_BOX_GEOM}
         material={TAG_MAT_HITBOX}
@@ -201,24 +218,36 @@ const AircraftTag = memo(function AircraftTag({
 })
 
 export function AircraftAirspace({
+  airport,
+  approaches,
+  dem,
   aircraft,
   selectedHex,
   trafficFilter,
   reliefLevel,
   showTrailsAndDrops,
+  showGroundTraffic,
   colorMode,
   onSelectAircraft,
   worldTargetsRef,
 }: AircraftAirspaceProps) {
   const [hoveredHex, setHoveredHex] = useState<string | null>(null)
 
-  // Filter visible traffic (always keeping any selected aircraft visible)
-  const visibleAircraft = useMemo(
-    () => aircraft.filter((ac) => ac.hex === selectedHex || matchesTrafficFilter(ac, trafficFilter)),
-    [aircraft, selectedHex, trafficFilter]
+  const isAlignedApproach = useCallback(
+    (ac: AircraftRecord) => matchApproachRunway(ac, airport, approaches) !== null,
+    [airport, approaches]
   )
 
-  // Auto-stagger tag stem heights (tiers 0, 1, 2) when airborne neighbors are within 3.8 NM & 2,800 ft
+  const visibleAircraft = useMemo(
+    () =>
+      aircraft.filter(
+        (ac) =>
+          ac.hex === selectedHex ||
+          matchesTrafficFilter(ac, trafficFilter, airport, isAlignedApproach, showGroundTraffic)
+      ),
+    [aircraft, airport, isAlignedApproach, selectedHex, showGroundTraffic, trafficFilter]
+  )
+
   const stemTierByHex = useMemo(() => {
     const map = new Map<string, 0 | 1 | 2>()
     const placed: { x: number; z: number; altFt: number; tier: 0 | 1 | 2 }[] = []
@@ -227,7 +256,7 @@ export function AircraftAirspace({
     const airborne = visibleAircraft
       .filter((ac) => !ac.onGround)
       .map((ac) => {
-        const [x, z] = latLonToDioramaXZ(ac.lat, ac.lon)
+        const [x, z] = latLonToDioramaXZ(ac.lat, ac.lon, airport)
         return { ac, x, z }
       })
       .sort((a, b) => a.x - b.x)
@@ -247,17 +276,66 @@ export function AircraftAirspace({
       placed.push({ x: item.x, z: item.z, altFt: item.ac.altFt, tier: chosenTier })
     }
     return map
-  }, [visibleAircraft])
+  }, [airport, visibleAircraft])
 
-  const geometries = useMemo(() => getSharedAircraftGeometryMap(), [])
+  // Build shallow geometry wrappers sharing vertex attributes with singleton geometries,
+  // plus per-instance livery color buffers & patched MeshStandardMaterial (strictly 6 draw calls!)
+  const categoryBundles = useMemo(() => {
+    const baseGeoms = getSharedAircraftGeometryMap()
+    const out = {} as Record<AircraftCategory, CategoryInstancedBundle>
+
+    for (const cat of CATEGORIES) {
+      const base = baseGeoms[cat]
+      const wrapper = new THREE.BufferGeometry()
+      wrapper.setAttribute('position', base.getAttribute('position'))
+      wrapper.setAttribute('normal', base.getAttribute('normal'))
+      wrapper.setAttribute('aPartZone', base.getAttribute('aPartZone'))
+      wrapper.setAttribute('aLocalPos', base.getAttribute('aLocalPos'))
+
+      const bodyAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_PER_CATEGORY * 3), 3)
+      const bellyAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_PER_CATEGORY * 3), 3)
+      const tailAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_PER_CATEGORY * 3), 3)
+      const accentAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_PER_CATEGORY * 3), 3)
+      bodyAttr.setUsage(THREE.DynamicDrawUsage)
+      bellyAttr.setUsage(THREE.DynamicDrawUsage)
+      tailAttr.setUsage(THREE.DynamicDrawUsage)
+      accentAttr.setUsage(THREE.DynamicDrawUsage)
+
+      wrapper.setAttribute('aLiveryBody', bodyAttr)
+      wrapper.setAttribute('aLiveryBelly', bellyAttr)
+      wrapper.setAttribute('aLiveryTail', tailAttr)
+      wrapper.setAttribute('aLiveryAccent', accentAttr)
+
+      out[cat] = {
+        geometry: wrapper,
+        patched: createLiveryMaterial(true),
+        bodyAttr,
+        bellyAttr,
+        tailAttr,
+        accentAttr,
+      }
+    }
+    return out
+  }, [])
+
+  // Sync uUseLivery uniform across all 6 category materials whenever colorMode changes
+  useEffect(() => {
+    const useLivery = colorMode === 'livery' ? 1.0 : 0.0
+    for (const cat of CATEGORIES) {
+      categoryBundles[cat].patched.uniforms.uUseLivery.value = useLivery
+    }
+  }, [categoryBundles, colorMode])
+
   const trailDotGeom = useMemo(() => new THREE.OctahedronGeometry(1, 0), [])
 
   const categoryMeshRefs = useRef<Record<AircraftCategory, THREE.InstancedMesh | null>>({
     super_quad: null,
+    heavy_747: null,
     widebody_twin: null,
     narrowbody_jet: null,
     regional_jet: null,
     turboprop: null,
+    helicopter: null,
     standard_delta: null,
   })
   const trailInstancedRef = useRef<THREE.InstancedMesh>(null)
@@ -275,7 +353,6 @@ export function AircraftAirspace({
     return geom
   }, [])
 
-  // 60-second predicted forward trajectory dashed vector for the selected aircraft
   const predictVectorGeom = useMemo(() => {
     const geom = new THREE.BufferGeometry()
     const buf = new Float32Array(PREDICT_VECTOR_DASHES * 2 * 3)
@@ -286,14 +363,17 @@ export function AircraftAirspace({
     return geom
   }, [])
 
-  // Dispose locally owned geometries on unmount (shared aircraft geometries persist globally)
   useEffect(() => {
     return () => {
       trailDotGeom.dispose()
       dropLineGeometry.dispose()
       predictVectorGeom.dispose()
+      for (const cat of CATEGORIES) {
+        categoryBundles[cat].geometry.dispose()
+        categoryBundles[cat].patched.material.dispose()
+      }
     }
-  }, [dropLineGeometry, predictVectorGeom, trailDotGeom])
+  }, [categoryBundles, dropLineGeometry, predictVectorGeom, trailDotGeom])
 
   const dummyObj = useMemo(() => new THREE.Object3D(), [])
   const tmpColor = useMemo(() => new THREE.Color(), [])
@@ -301,14 +381,15 @@ export function AircraftAirspace({
   const tmpTagWorldPos = useMemo(() => new THREE.Vector3(), [])
   const tmpCamPos = useMemo(() => new THREE.Vector3(), [])
 
-  // Pre-allocated scratch structures for zero-GC useFrame loop
   const activeHexesRef = useRef<Set<string>>(new Set())
   const countsRef = useRef<Record<AircraftCategory, number>>({
     super_quad: 0,
+    heavy_747: 0,
     widebody_twin: 0,
     narrowbody_jet: 0,
     regional_jet: 0,
     turboprop: 0,
+    helicopter: 0,
     standard_delta: 0,
   })
 
@@ -346,9 +427,9 @@ export function AircraftAirspace({
         const ageSec = Math.max(0, (nowMono - pt.timestampMs) / 1000)
         if (ageSec > 30.5) continue
 
-        const [x, z] = latLonToDioramaXZ(pt.lat, pt.lon)
+        const [x, z] = latLonToDioramaXZ(pt.lat, pt.lon, airport)
         if (Math.hypot(x, z) > DIORAMA_RADIUS_M * 0.99) continue
-        const y = altitudeToDioramaY(pt.altFt, pt.onGround, x, z, reliefLevel)
+        const y = altitudeToDioramaY(pt.altFt, pt.onGround, x, z, reliefLevel, dem, airport.elevationFt)
 
         const fade = Math.max(0, 1 - ageSec / 30)
         const dotScale = (isSelected || isEmergency ? 0.0011 : 0.00078) * (0.32 + 0.68 * fade)
@@ -374,7 +455,7 @@ export function AircraftAirspace({
     mesh.count = instanceIdx
     mesh.instanceMatrix.needsUpdate = true
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
-  }, [dummyObj, reliefLevel, selectedHex, showTrailsAndDrops, tmpColor, visibleAircraft])
+  }, [airport, dem, dummyObj, reliefLevel, selectedHex, showTrailsAndDrops, tmpColor, visibleAircraft])
 
   useFrame((state) => {
     const nowMono = performance.now()
@@ -382,10 +463,12 @@ export function AircraftAirspace({
 
     const counts = countsRef.current
     counts.super_quad = 0
+    counts.heavy_747 = 0
     counts.widebody_twin = 0
     counts.narrowbody_jet = 0
     counts.regional_jet = 0
     counts.turboprop = 0
+    counts.helicopter = 0
     counts.standard_delta = 0
 
     const dropAttr = dropLineGeometry.getAttribute('position') as THREE.BufferAttribute
@@ -409,14 +492,15 @@ export function AircraftAirspace({
         ac.groundSpeedKts,
         ac.headingDeg,
         ac.verticalRateFpm,
-        dtSec
+        dtSec,
+        airport
       )
 
-      const [x, z] = latLonToDioramaXZ(dr.lat, dr.lon)
+      const [x, z] = latLonToDioramaXZ(dr.lat, dr.lon, airport)
       if (Math.hypot(x, z) > DIORAMA_RADIUS_M * 0.995) continue
 
-      const groundY = getTerrainHeightAtXZ(x, z, reliefLevel)
-      const y = altitudeToDioramaY(dr.altFt, ac.onGround, x, z, reliefLevel)
+      const groundY = getTerrainHeightAtXZ(x, z, reliefLevel, dem)
+      const y = altitudeToDioramaY(dr.altFt, ac.onGround, x, z, reliefLevel, dem, airport.elevationFt)
 
       activeHexes.add(ac.hex)
       const isSelected = ac.hex === selectedHex
@@ -428,8 +512,9 @@ export function AircraftAirspace({
         selectedRecordLive = { ac, lat: dr.lat, lon: dr.lon, altFt: dr.altFt }
       }
 
-      // 1. Update Category InstancedMesh
+      // 1. Update Category InstancedMesh + Per-Instance Airline Livery Buffers
       const catMesh = categoryMeshRefs.current[ac.category]
+      const bundle = categoryBundles[ac.category]
       const catIdx = counts[ac.category]
       if (catMesh && catIdx < MAX_PER_CATEGORY) {
         const yawRad = -(ac.headingDeg * Math.PI) / 180
@@ -437,32 +522,53 @@ export function AircraftAirspace({
 
         dummyObj.position.set(x, y, z)
         dummyObj.rotation.set(pitchRad, yawRad, 0, 'YXZ')
-        const baseScale = ac.onGround ? 0.52 : 1.0
+        const baseScale = ac.onGround ? 0.56 : 1.0
         dummyObj.scale.setScalar(baseScale * (isSelected ? 1.3 : isHovered ? 1.18 : 1.0))
         dummyObj.updateMatrix()
         catMesh.setMatrixAt(catIdx, dummyObj.matrix)
 
-        let col: THREE.Color
-        if (isEmergency) {
-          col = COLOR_EMERGENCY
-        } else if (isSelected) {
-          col = COLOR_SELECTED
-        } else if (isHovered) {
-          col = COLOR_HOVERED
-        } else if (colorMode === 'phase') {
-          if (ac.onGround) {
-            col = COLOR_GROUND
-          } else if (ac.verticalRateFpm > 250) {
-            col = COLOR_CLIMB
-          } else if (ac.verticalRateFpm < -250) {
-            col = COLOR_DESCEND
-          } else {
-            col = ac.category === 'super_quad' ? COLOR_SUPER : COLOR_DEFAULT
-          }
+        if (colorMode === 'livery') {
+          const livery = resolveAirlineLivery(ac.callsign)
+          tmpColor.set(livery.body)
+          bundle.bodyAttr.setXYZ(catIdx, tmpColor.r, tmpColor.g, tmpColor.b)
+          tmpColor.set(livery.belly)
+          bundle.bellyAttr.setXYZ(catIdx, tmpColor.r, tmpColor.g, tmpColor.b)
+          tmpColor.set(livery.tail)
+          bundle.tailAttr.setXYZ(catIdx, tmpColor.r, tmpColor.g, tmpColor.b)
+          tmpColor.set(livery.accent)
+          bundle.accentAttr.setXYZ(catIdx, tmpColor.r, tmpColor.g, tmpColor.b)
+
+          const tint = isEmergency
+            ? COLOR_EMERGENCY
+            : isSelected
+              ? COLOR_SELECTED
+              : isHovered
+                ? COLOR_HOVERED
+                : COLOR_NONE
+          catMesh.setColorAt(catIdx, tint)
         } else {
-          col = ac.category === 'super_quad' ? COLOR_SUPER : COLOR_DEFAULT
+          let col: THREE.Color
+          if (isEmergency) {
+            col = COLOR_EMERGENCY
+          } else if (isSelected) {
+            col = COLOR_SELECTED
+          } else if (isHovered) {
+            col = COLOR_HOVERED
+          } else if (colorMode === 'phase') {
+            if (ac.onGround) {
+              col = COLOR_GROUND
+            } else if (ac.verticalRateFpm > 250) {
+              col = COLOR_CLIMB
+            } else if (ac.verticalRateFpm < -250) {
+              col = COLOR_DESCEND
+            } else {
+              col = ac.category === 'super_quad' || ac.category === 'heavy_747' ? COLOR_SUPER : COLOR_DEFAULT
+            }
+          } else {
+            col = ac.category === 'super_quad' || ac.category === 'heavy_747' ? COLOR_SUPER : COLOR_DEFAULT
+          }
+          catMesh.setColorAt(catIdx, col)
         }
-        catMesh.setColorAt(catIdx, col)
         counts[ac.category] = catIdx + 1
       }
 
@@ -529,10 +635,17 @@ export function AircraftAirspace({
 
     for (const cat of CATEGORIES) {
       const m = categoryMeshRefs.current[cat]
+      const bundle = categoryBundles[cat]
       if (m) {
         m.count = counts[cat]
         m.instanceMatrix.needsUpdate = true
         if (m.instanceColor) m.instanceColor.needsUpdate = true
+        if (colorMode === 'livery' && counts[cat] > 0) {
+          bundle.bodyAttr.needsUpdate = true
+          bundle.bellyAttr.needsUpdate = true
+          bundle.tailAttr.needsUpdate = true
+          bundle.accentAttr.needsUpdate = true
+        }
       }
     }
 
@@ -554,17 +667,17 @@ export function AircraftAirspace({
         const t0 = d * stepSec + stepSec * 0.15
         const t1 = (d + 1) * stepSec - stepSec * 0.2
         const p0 = deadReckonPosition(
-          lat, lon, altFt, ac.onGround, ac.groundSpeedKts, ac.headingDeg, ac.verticalRateFpm, t0
+          lat, lon, altFt, ac.onGround, ac.groundSpeedKts, ac.headingDeg, ac.verticalRateFpm, t0, airport
         )
         const p1 = deadReckonPosition(
-          lat, lon, altFt, ac.onGround, ac.groundSpeedKts, ac.headingDeg, ac.verticalRateFpm, t1
+          lat, lon, altFt, ac.onGround, ac.groundSpeedKts, ac.headingDeg, ac.verticalRateFpm, t1, airport
         )
-        const [x0, z0] = latLonToDioramaXZ(p0.lat, p0.lon)
-        const [x1, z1] = latLonToDioramaXZ(p1.lat, p1.lon)
+        const [x0, z0] = latLonToDioramaXZ(p0.lat, p0.lon, airport)
+        const [x1, z1] = latLonToDioramaXZ(p1.lat, p1.lon, airport)
         if (Math.hypot(x1, z1) > DIORAMA_RADIUS_M * 0.99) break
 
-        const y0 = altitudeToDioramaY(p0.altFt, ac.onGround, x0, z0, reliefLevel)
-        const y1 = altitudeToDioramaY(p1.altFt, ac.onGround, x1, z1, reliefLevel)
+        const y0 = altitudeToDioramaY(p0.altFt, ac.onGround, x0, z0, reliefLevel, dem, airport.elevationFt)
+        const y1 = altitudeToDioramaY(p1.altFt, ac.onGround, x1, z1, reliefLevel, dem, airport.elevationFt)
 
         const base = predVerts * 3
         predArr[base] = x0; predArr[base + 1] = y0; predArr[base + 2] = z0
@@ -603,24 +716,16 @@ export function AircraftAirspace({
 
   return (
     <group>
-      {/* 6 Category InstancedMeshes for 3D Aircraft Type Silhouettes */}
+      {/* 6 Category InstancedMeshes with Smooth Geometry & Multi-Zone Instanced Airline Liveries */}
       {CATEGORIES.map((cat) => (
         <instancedMesh
           key={cat}
           ref={(el) => {
             categoryMeshRefs.current[cat] = el
           }}
-          args={[geometries[cat], undefined, MAX_PER_CATEGORY]}
+          args={[categoryBundles[cat].geometry, categoryBundles[cat].patched.material, MAX_PER_CATEGORY]}
           frustumCulled={false}
-        >
-          <meshStandardMaterial
-            color="#ffffff"
-            emissive="#00a8cc"
-            emissiveIntensity={0.45}
-            roughness={0.25}
-            metalness={0.35}
-          />
-        </instancedMesh>
+        />
       ))}
 
       {/* Instanced 30-Second Fading Dotted Flight Trails */}
@@ -658,7 +763,7 @@ export function AircraftAirspace({
         />
       </mesh>
 
-      {/* Auto-Staggered High-Resolution 128px-SDF Spatial Tags (Memoized + Shared Resources) */}
+      {/* Auto-Staggered High-Resolution 128px-SDF Spatial Tags */}
       {visibleAircraft.map((ac) => (
         <AircraftTag
           key={ac.hex}
